@@ -4,7 +4,7 @@ on:
   push:
     branches: [ "main", "master" ]
     paths-ignore:
-      - 'revisi_masuk/**'
+      - 'revisi_*.zip'
       - '**.md'
   workflow_run:
     workflows: [ "Auto Unpack Revisi ZIP" ]
