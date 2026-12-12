@@ -1,11 +1,14 @@
 package com.fastauto.engine
 
+import android.Manifest
 import android.app.Activity
 import android.app.NotificationChannel
 import android.app.NotificationManager
+import android.app.PendingIntent
 import android.app.Service
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
 import android.content.res.Configuration
 import android.graphics.PixelFormat
@@ -21,13 +24,19 @@ import android.os.HandlerThread
 import android.os.IBinder
 import android.os.Looper
 import android.os.Process
+import android.os.SystemClock
+import android.provider.Settings
 import android.util.DisplayMetrics
 import android.view.Display
+import android.view.Gravity
 import android.view.Surface
+import android.view.View
 import android.view.WindowManager
 import androidx.core.app.NotificationCompat
-import java.nio.ByteBuffer
-import java.nio.ByteOrder
+import androidx.core.content.ContextCompat
+import java.util.concurrent.CopyOnWriteArraySet
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
 
 class ScreenCaptureService : Service() {
 
@@ -42,55 +51,137 @@ class ScreenCaptureService : Service() {
     data class EvalOutcome(
         val status: EvalStatus,
         val matchedCount: Int = 0,
-        val detail: String = ""
+        val detail: String = "",
+        val actualHex1: String = "",
+        val actualHex2: String = "",
+        val latencyMs: Long = 0L
+    )
+
+    /**
+     * Kontrak host overlay alat bidik agar siklus hidup overlay menempel pada Service
+     * (tidak ikut hancur saat MainActivity ditutup atau dibunuh OS).
+     */
+    interface PickerOverlayHost {
+        fun show(service: ScreenCaptureService)
+        fun hide()
+        fun onDisplayChanged()
+        fun isShowing(): Boolean
+    }
+
+    private class ReaderSession(
+        val generation: Long,
+        val reader: ImageReader
+    ) {
+        var inFlightOps: Int = 0
+        var retired: Boolean = false
+        var closed: Boolean = false
+
+        fun closeLocked() {
+            if (!closed) {
+                closed = true
+                try { reader.setOnImageAvailableListener(null, null) } catch (_: Throwable) {}
+                try { reader.close() } catch (_: Throwable) {}
+            }
+        }
+    }
+
+    private class PickerFrameSnapshot(
+        val data: ByteArray,
+        val width: Int,
+        val height: Int,
+        val rowStride: Int,
+        val pixelStride: Int
     )
 
     companion object {
         const val ACTION_STOP_SERVICE = "com.fastauto.engine.action.STOP_SERVICE"
+        const val ACTION_SHOW_PICKER = "com.fastauto.engine.action.SHOW_PICKER"
+        const val ACTION_HIDE_PICKER = "com.fastauto.engine.action.HIDE_PICKER"
+
         const val EXTRA_RESULT_CODE = "com.fastauto.engine.extra.RESULT_CODE"
         const val EXTRA_DATA = "com.fastauto.engine.extra.DATA"
 
-        const val COLOR_MODE_DUAL_SIMULTANEOUS = 1
-        const val COLOR_MODE_SINGLE = 2
-        const val COLOR_MODE_PICK_ONE = 3
+        const val COLOR_MODE_DUAL_SIMULTANEOUS = ColorEngineMath.COLOR_MODE_DUAL_SIMULTANEOUS
+        const val COLOR_MODE_SINGLE = ColorEngineMath.COLOR_MODE_SINGLE
+        const val COLOR_MODE_PICK_ONE = ColorEngineMath.COLOR_MODE_PICK_ONE
 
-        const val PICK_ONE_COLOR_1 = 1
-        const val PICK_ONE_COLOR_2 = 2
+        const val PICK_ONE_COLOR_1 = ColorEngineMath.PICK_ONE_COLOR_1
+        const val PICK_ONE_COLOR_2 = ColorEngineMath.PICK_ONE_COLOR_2
 
-        const val LOGIC_AND = 0
-        const val LOGIC_OR = 1
+        const val LOGIC_AND = ColorEngineMath.LOGIC_AND
+        const val LOGIC_OR = ColorEngineMath.LOGIC_OR
 
         private const val NOTIFICATION_ID = 1
+        private const val ALERT_NOTIFICATION_ID = 2
         private const val CHANNEL_ID = "fastauto_capture_channel"
-        private const val SINGLE_FRAME_WAIT_MS = 120L
+        private const val ALERT_CHANNEL_ID = "fastauto_alert_channel"
+
+        // Tunggu adaptif: bangun instan dalam belasan ms saat frame tiba,
+        // namun tetap tahan layar statis hingga 280 ms dengan compositor nudge di 75 ms.
+        private const val ADAPTIVE_FRAME_WAIT_MS = 280L
+        private const val NUDGE_TRIGGER_MS = 75L
+        private const val NUDGE_REMOVE_DELAY_MS = 24L
+        private const val NUDGE_COOLDOWN_MS = 160L
+        private const val MAX_FRAME_WAIT_SLICE_MS = 25L
 
         @Volatile var screenWidth: Int = 0
         @Volatile var screenHeight: Int = 0
         @Volatile var screenDensity: Int = 0
         @Volatile var screenRotation: Int = Surface.ROTATION_0
+        @Volatile var capturedContentVisible: Boolean = true
 
         private val stateLock = Object()
         private val frameLock = Object()
+        private val pickerCacheLock = Object()
 
-        private var appContextRef: Context? = null
+        @Volatile private var serviceInstance: ScreenCaptureService? = null
+        @Volatile private var pickerHostFactory: ((Context) -> PickerOverlayHost)? = null
+
         private var mediaProjection: MediaProjection? = null
         private var projectionCallback: MediaProjection.Callback? = null
         private var virtualDisplay: VirtualDisplay? = null
-        private var imageReader: ImageReader? = null
+        private var currentSession: ReaderSession? = null
+        private var sessionGenCounter: Long = 0L
 
         private var frameThread: HandlerThread? = null
         private var frameHandler: Handler? = null
         private val mainHandler = Handler(Looper.getMainLooper())
 
-        private var activeReadersCount: Int = 0
         private var pickerActiveFlag: Boolean = false
         private var pickerHoldsReader: Boolean = false
         private var frameCounter: Long = 0L
+
+        private var pickerFrameCache: PickerFrameSnapshot? = null
+        private val lastNudgeUptimeMs = AtomicLong(0L)
+        private val stateListeners = CopyOnWriteArraySet<(Boolean) -> Unit>()
 
         private val frameAvailableListener = ImageReader.OnImageAvailableListener {
             synchronized(frameLock) {
                 frameCounter++
                 frameLock.notifyAll()
+            }
+        }
+
+        fun registerPickerHostFactory(factory: (Context) -> PickerOverlayHost) {
+            pickerHostFactory = factory
+        }
+
+        fun addStateListener(listener: (Boolean) -> Unit) {
+            stateListeners.add(listener)
+        }
+
+        fun removeStateListener(listener: (Boolean) -> Unit) {
+            stateListeners.remove(listener)
+        }
+
+        private fun notifyEngineStateChanged(ready: Boolean) {
+            if (stateListeners.isEmpty()) return
+            mainHandler.post {
+                for (listener in stateListeners) {
+                    try {
+                        listener(ready)
+                    } catch (_: Throwable) {}
+                }
             }
         }
 
@@ -100,22 +191,33 @@ class ScreenCaptureService : Service() {
             }
         }
 
+        fun isPickerOverlayShowing(): Boolean {
+            return serviceInstance?.isOverlayShowingInternal() == true
+        }
+
         fun setPickerActive(active: Boolean) {
             synchronized(stateLock) {
                 pickerActiveFlag = active
                 if (active) {
                     if (!pickerHoldsReader && mediaProjection != null && virtualDisplay != null) {
-                        if (attachReaderLocked(maxImages = 2) != null) {
-                            activeReadersCount++
+                        if (ensureCurrentSessionLocked(maxImages = 2) != null) {
                             pickerHoldsReader = true
                         }
                     }
                 } else {
-                    if (pickerHoldsReader) {
-                        pickerHoldsReader = false
-                        releaseReaderLocked()
+                    pickerHoldsReader = false
+                    clearPickerFrameCache()
+                    val s = currentSession
+                    if (s != null && s.inFlightOps <= 0) {
+                        retireCurrentSessionLocked()
                     }
                 }
+            }
+        }
+
+        fun clearPickerFrameCache() {
+            synchronized(pickerCacheLock) {
+                pickerFrameCache = null
             }
         }
 
@@ -128,11 +230,18 @@ class ScreenCaptureService : Service() {
             refWidth: Int, refHeight: Int, refRotation: Int,
             radius: Int, step: Int, tolerance: Int, minMatches: Int
         ): EvalOutcome {
+            val startNanos = System.nanoTime()
+
             val activeMode = when (colorMode) {
                 COLOR_MODE_DUAL_SIMULTANEOUS -> COLOR_MODE_DUAL_SIMULTANEOUS
                 COLOR_MODE_SINGLE -> COLOR_MODE_SINGLE
                 COLOR_MODE_PICK_ONE -> COLOR_MODE_PICK_ONE
-                else -> return EvalOutcome(EvalStatus.ERR_INVALID_CONFIG, 0, "INVALID_COLOR_MODE")
+                else -> return EvalOutcome(
+                    status = EvalStatus.ERR_INVALID_CONFIG,
+                    matchedCount = 0,
+                    detail = "INVALID_COLOR_MODE",
+                    latencyMs = elapsedMsSince(startNanos)
+                )
             }
 
             val useColor1: Boolean
@@ -152,138 +261,277 @@ class ScreenCaptureService : Service() {
                             useColor1 = true
                             useColor2 = false
                         }
-                        else -> return EvalOutcome(EvalStatus.ERR_INVALID_CONFIG, 0, "INVALID_PICK_ONE_TARGET")
+                        else -> return EvalOutcome(
+                            status = EvalStatus.ERR_INVALID_CONFIG,
+                            matchedCount = 0,
+                            detail = "INVALID_PICK_ONE_TARGET",
+                            latencyMs = elapsedMsSince(startNanos)
+                        )
                     }
                 }
                 COLOR_MODE_DUAL_SIMULTANEOUS -> {
                     useColor1 = true
                     useColor2 = true
                 }
-                else -> return EvalOutcome(EvalStatus.ERR_INVALID_CONFIG, 0, "INVALID_COLOR_MODE")
+                else -> return EvalOutcome(
+                    status = EvalStatus.ERR_INVALID_CONFIG,
+                    matchedCount = 0,
+                    detail = "INVALID_COLOR_MODE",
+                    latencyMs = elapsedMsSince(startNanos)
+                )
             }
 
-            val rad = radius.coerceIn(1, 600)
-            val stp = step.coerceIn(1, 24)
-            val tol = tolerance.coerceIn(0, 255)
-            val reqMatches = minMatches.coerceIn(1, 500)
+            val rad = radius.coerceIn(ColorEngineMath.MIN_RADIUS, ColorEngineMath.MAX_RADIUS)
+            val stp = step.coerceIn(ColorEngineMath.MIN_STEP, ColorEngineMath.MAX_STEP)
+            val tol = tolerance.coerceIn(ColorEngineMath.MIN_TOLERANCE, ColorEngineMath.MAX_TOLERANCE)
+            val reqMatches = minMatches.coerceIn(ColorEngineMath.MIN_MATCHES, ColorEngineMath.MAX_MATCHES)
 
-            var acquiredHere = false
+            val deadlineNanos = startNanos + (ADAPTIVE_FRAME_WAIT_MS * 1_000_000L)
+            var session: ReaderSession? = null
+            var curRot = Surface.ROTATION_0
             var prevFrameSeq = 0L
-            val curRot: Int
 
             synchronized(stateLock) {
                 if (mediaProjection == null || virtualDisplay == null || screenWidth <= 0 || screenHeight <= 0) {
-                    return EvalOutcome(EvalStatus.ERR_ENGINE_NOT_READY, 0, "ENGINE_NOT_READY")
+                    return EvalOutcome(
+                        status = EvalStatus.ERR_ENGINE_NOT_READY,
+                        matchedCount = 0,
+                        detail = "ENGINE_NOT_READY",
+                        latencyMs = elapsedMsSince(startNanos)
+                    )
                 }
                 curRot = screenRotation
                 prevFrameSeq = synchronized(frameLock) { frameCounter }
-
-                if (attachReaderLocked(maxImages = 2) == null) {
-                    return EvalOutcome(EvalStatus.ERR_CAPTURE_FAILED, 0, "READER_ATTACH_FAILED")
+                val s = acquireSessionForOpLocked(maxImages = 2)
+                if (s == null) {
+                    return EvalOutcome(
+                        status = EvalStatus.ERR_CAPTURE_FAILED,
+                        matchedCount = 0,
+                        detail = "READER_ATTACH_FAILED",
+                        latencyMs = elapsedMsSince(startNanos)
+                    )
                 }
-                activeReadersCount++
-                acquiredHere = true
+                session = s
             }
 
             try {
-                val deadlineNanos = System.nanoTime() + (SINGLE_FRAME_WAIT_MS * 1_000_000L)
-                var image: Image? = acquireFreshImageLocked()
+                var activeSession = session!!
+                var image: Image? = tryAcquireLatestImage(activeSession)
+                var nudgeSent = false
 
                 while (image == null) {
-                    val remNanos = deadlineNanos - System.nanoTime()
+                    val nowNanos = System.nanoTime()
+                    val remNanos = deadlineNanos - nowNanos
                     if (remNanos <= 0L) break
 
-                    val waitMs = ((remNanos + 999_999L) / 1_000_000L).coerceIn(1L, 30L)
+                    // Jika terjadi resize/rotasi saat menunggu frame, pindah aman ke sesi terbaru
+                    if (isSessionRetired(activeSession)) {
+                        releaseSessionForOp(activeSession)
+                        session = null
+                        val nextSession = synchronized(stateLock) {
+                            if (mediaProjection == null || virtualDisplay == null || screenWidth <= 0 || screenHeight <= 0) {
+                                null
+                            } else {
+                                curRot = screenRotation
+                                prevFrameSeq = synchronized(frameLock) { frameCounter }
+                                acquireSessionForOpLocked(maxImages = 2)
+                            }
+                        } ?: return EvalOutcome(
+                            status = EvalStatus.ERR_ENGINE_NOT_READY,
+                            matchedCount = 0,
+                            detail = "ENGINE_STOPPED_DURING_CAPTURE",
+                            latencyMs = elapsedMsSince(startNanos)
+                        )
+                        session = nextSession
+                        activeSession = nextSession
+                        image = tryAcquireLatestImage(activeSession)
+                        if (image != null) break
+                    }
+
+                    val elapsedMs = (nowNanos - startNanos) / 1_000_000L
+                    if (!nudgeSent && elapsedMs >= NUDGE_TRIGGER_MS) {
+                        nudgeSent = true
+                        val avoidTopLeft = (useColor1 && x1 <= 8 && y1 <= 8) || (useColor2 && x2 <= 8 && y2 <= 8)
+                        triggerCompositorNudge(avoidTopLeft)
+                    }
+
+                    val waitMs = ((remNanos + 999_999L) / 1_000_000L).coerceIn(1L, MAX_FRAME_WAIT_SLICE_MS)
                     synchronized(frameLock) {
                         if (frameCounter == prevFrameSeq) {
                             try {
                                 frameLock.wait(waitMs)
                             } catch (_: InterruptedException) {
                                 Thread.currentThread().interrupt()
-                                return EvalOutcome(EvalStatus.ERR_CAPTURE_FAILED, 0, "INTERRUPTED")
+                                return EvalOutcome(
+                                    status = EvalStatus.ERR_CAPTURE_FAILED,
+                                    matchedCount = 0,
+                                    detail = "INTERRUPTED",
+                                    latencyMs = elapsedMsSince(startNanos)
+                                )
                             }
                         }
                         prevFrameSeq = frameCounter
                     }
-                    image = acquireFreshImageLocked()
+                    image = tryAcquireLatestImage(activeSession)
                 }
 
-                if (image == null) {
-                    return EvalOutcome(EvalStatus.ERR_CAPTURE_FAILED, 0, "NO_FRESH_FRAME")
-                }
+                val captured = image ?: return EvalOutcome(
+                    status = EvalStatus.ERR_CAPTURE_FAILED,
+                    matchedCount = 0,
+                    detail = "NO_FRESH_FRAME",
+                    latencyMs = elapsedMsSince(startNanos)
+                )
 
                 return try {
-                    val imgW = image.width
-                    val imgH = image.height
+                    val imgW = captured.width
+                    val imgH = captured.height
                     if (imgW <= 0 || imgH <= 0) {
-                        EvalOutcome(EvalStatus.ERR_CAPTURE_FAILED, 0, "INVALID_IMAGE_SIZE")
+                        EvalOutcome(
+                            status = EvalStatus.ERR_CAPTURE_FAILED,
+                            matchedCount = 0,
+                            detail = "INVALID_IMAGE_SIZE",
+                            latencyMs = elapsedMsSince(startNanos)
+                        )
                     } else {
-                        val mapped1 = mapCoordinateToCurrentBuffer(
-                            x1, y1, refWidth, refHeight, refRotation,
-                            imgW, imgH, curRot
-                        )
-                        val mapped2 = mapCoordinateToCurrentBuffer(
-                            x2, y2, refWidth, refHeight, refRotation,
-                            imgW, imgH, curRot
-                        )
-                        val mappedRad = mapRadiusToCurrentBuffer(
-                            rad, refWidth, refHeight, imgW, imgH
-                        )
+                        val planes = try { captured.planes } catch (_: Throwable) { null }
+                        if (planes == null || planes.isEmpty()) {
+                            EvalOutcome(
+                                status = EvalStatus.ERR_CAPTURE_FAILED,
+                                matchedCount = 0,
+                                detail = "EMPTY_PLANES",
+                                latencyMs = elapsedMsSince(startNanos)
+                            )
+                        } else {
+                            val plane = planes[0]
+                            val buf = plane.buffer
+                            val rs = plane.rowStride
+                            val ps = plane.pixelStride
+                            if (rs <= 0 || ps <= 0) {
+                                EvalOutcome(
+                                    status = EvalStatus.ERR_CAPTURE_FAILED,
+                                    matchedCount = 0,
+                                    detail = "INVALID_STRIDE",
+                                    latencyMs = elapsedMsSince(startNanos)
+                                )
+                            } else {
+                                val p1 = ColorEngineMath.mapCoordinatePacked(
+                                    x1, y1, refWidth, refHeight, refRotation,
+                                    imgW, imgH, curRot
+                                )
+                                val p2 = ColorEngineMath.mapCoordinatePacked(
+                                    x2, y2, refWidth, refHeight, refRotation,
+                                    imgW, imgH, curRot
+                                )
+                                val mappedRad = ColorEngineMath.mapRadiusToCurrentBuffer(
+                                    rad, refWidth, refHeight, imgW, imgH
+                                )
 
-                        evaluateRoiOnce(
-                            image = image,
-                            useColor1 = useColor1,
-                            useColor2 = useColor2,
-                            colorLogic = colorLogic,
-                            cx1 = mapped1.first, cy1 = mapped1.second, rgb1 = rgb1,
-                            cx2 = mapped2.first, cy2 = mapped2.second, rgb2 = rgb2,
-                            radius = mappedRad,
-                            step = stp,
-                            tolerance = tol,
-                            minMatches = reqMatches
-                        )
+                                val eval = ColorEngineMath.evaluateBufferRoi(
+                                    buf = buf,
+                                    limit = buf.limit(),
+                                    width = imgW,
+                                    height = imgH,
+                                    rowStride = rs,
+                                    pixelStride = ps,
+                                    useColor1 = useColor1,
+                                    useColor2 = useColor2,
+                                    colorLogic = colorLogic,
+                                    cx1 = ColorEngineMath.unpackX(p1),
+                                    cy1 = ColorEngineMath.unpackY(p1),
+                                    rgb1 = rgb1,
+                                    cx2 = ColorEngineMath.unpackX(p2),
+                                    cy2 = ColorEngineMath.unpackY(p2),
+                                    rgb2 = rgb2,
+                                    radius = mappedRad,
+                                    step = stp,
+                                    tolerance = tol,
+                                    minMatches = reqMatches
+                                )
+
+                                EvalOutcome(
+                                    status = if (eval.matched) EvalStatus.MATCHED else EvalStatus.NOT_MATCHED,
+                                    matchedCount = eval.matchedCount,
+                                    detail = if (eval.matched) "MATCHED" else "NOT_MATCHED",
+                                    actualHex1 = eval.actualHex1,
+                                    actualHex2 = eval.actualHex2,
+                                    latencyMs = elapsedMsSince(startNanos)
+                                )
+                            }
+                        }
                     }
                 } finally {
-                    try { image.close() } catch (_: Throwable) {}
+                    try { captured.close() } catch (_: Throwable) {}
                 }
             } finally {
-                if (acquiredHere) {
-                    synchronized(stateLock) {
-                        releaseReaderLocked()
-                    }
-                }
+                session?.let { releaseSessionForOp(it) }
             }
         }
 
-        fun getPixelHex(x: Int, y: Int): String? {
-            var tempReader = false
+        /**
+         * Membaca warna Hex pada koordinat (x, y) untuk alat bidik.
+         * Menggunakan Picker Frame Cache nol-lag selama alat bidik aktif agar geser crosshair
+         * dan D-pad 1 piksel tidak pernah macet atau menampilkan "N/A" di layar statis.
+         */
+        fun getPixelHex(x: Int, y: Int, forceFresh: Boolean = false): String? {
+            var session: ReaderSession? = null
             var prevSeq = 0L
+            var pickerMode = false
+            var curW = 0
+            var curH = 0
 
             synchronized(stateLock) {
                 if (mediaProjection == null || virtualDisplay == null || screenWidth <= 0 || screenHeight <= 0) {
                     return null
                 }
+                pickerMode = pickerHoldsReader
+                curW = screenWidth
+                curH = screenHeight
                 prevSeq = synchronized(frameLock) { frameCounter }
-                if (imageReader == null) {
-                    if (attachReaderLocked(maxImages = 2) == null) {
-                        return null
-                    }
-                    activeReadersCount++
-                    tempReader = true
-                }
+                session = acquireSessionForOpLocked(maxImages = 2) ?: return null
             }
 
+            val activeSession = session!!
             try {
-                val deadlineNanos = System.nanoTime() + (SINGLE_FRAME_WAIT_MS * 1_000_000L)
-                var img: Image? = acquireFreshImageLocked()
+                // 1. Ambil frame segar secara non-blocking terlebih dahulu jika tersedia
+                var img: Image? = tryAcquireLatestImage(activeSession)
+                if (img != null) {
+                    return try {
+                        if (pickerMode) {
+                            updatePickerFrameCache(img)
+                        }
+                        readRgbHexFromImage(img, x, y)
+                    } finally {
+                        try { img.close() } catch (_: Throwable) {}
+                    }
+                }
+
+                // 2. Jalur cepat nol-lag (< 0.1 ms) saat layar diam dan cache alat bidik sudah siap
+                if (pickerMode && !forceFresh) {
+                    val cachedHex = readFromPickerFrameCache(x, y, curW, curH)
+                    if (cachedHex != null) return cachedHex
+                }
+
+                // 3. Tunggu frame baru secara adaptif + compositor nudge jika cache belum ada / forceFresh
+                val startNanos = System.nanoTime()
+                val deadlineNanos = startNanos + (ADAPTIVE_FRAME_WAIT_MS * 1_000_000L)
+                var nudgeSent = false
 
                 while (img == null) {
-                    val rem = deadlineNanos - System.nanoTime()
-                    if (rem <= 0L) break
+                    val nowNanos = System.nanoTime()
+                    val remNanos = deadlineNanos - nowNanos
+                    if (remNanos <= 0L || isSessionRetired(activeSession)) break
+
+                    val elapsedMs = (nowNanos - startNanos) / 1_000_000L
+                    if (!nudgeSent && elapsedMs >= NUDGE_TRIGGER_MS) {
+                        nudgeSent = true
+                        triggerCompositorNudge(avoidTopLeft = (x <= 8 && y <= 8))
+                    }
+
+                    val waitMs = ((remNanos + 999_999L) / 1_000_000L).coerceIn(1L, MAX_FRAME_WAIT_SLICE_MS)
                     synchronized(frameLock) {
                         if (frameCounter == prevSeq) {
                             try {
-                                frameLock.wait(25L)
+                                frameLock.wait(waitMs)
                             } catch (_: InterruptedException) {
                                 Thread.currentThread().interrupt()
                                 return null
@@ -291,35 +539,33 @@ class ScreenCaptureService : Service() {
                         }
                         prevSeq = frameCounter
                     }
-                    img = acquireFreshImageLocked()
+                    img = tryAcquireLatestImage(activeSession)
                 }
 
-                val target = img ?: return null
-                return try {
-                    readRgbHexFromImage(target, x, y)
-                } finally {
-                    try { target.close() } catch (_: Throwable) {}
-                }
-            } finally {
-                if (tempReader) {
-                    synchronized(stateLock) {
-                        releaseReaderLocked()
+                val target = img
+                if (target != null) {
+                    return try {
+                        if (pickerMode) {
+                            updatePickerFrameCache(target)
+                        }
+                        readRgbHexFromImage(target, x, y)
+                    } finally {
+                        try { target.close() } catch (_: Throwable) {}
                     }
                 }
+
+                // 4. Fallback ke cache terakhir yang masih valid agar alat bidik tidak berkedip "N/A"
+                if (pickerMode) {
+                    return readFromPickerFrameCache(x, y, curW, curH)
+                }
+                return null
+            } finally {
+                releaseSessionForOp(activeSession)
             }
         }
 
-        fun parseHexToIntOrNull(hex: String?): Int? {
-            if (hex == null) return null
-            val trimmed = hex.trim()
-            val clean = if (trimmed.startsWith("#")) trimmed.substring(1) else trimmed
-            if (clean.length != 6) return null
-            return try {
-                clean.toInt(16) and 0xFFFFFF
-            } catch (_: NumberFormatException) {
-                null
-            }
-        }
+        fun parseHexToIntOrNull(hex: String?): Int? =
+            ColorEngineMath.parseHexToIntOrNull(hex)
 
         fun mapCoordinateToCurrentBuffer(
             x: Int,
@@ -330,61 +576,56 @@ class ScreenCaptureService : Service() {
             bufW: Int,
             bufH: Int,
             bufRot: Int
-        ): Pair<Int, Int> {
-            val safeX = x.coerceAtLeast(0)
-            val safeY = y.coerceAtLeast(0)
-            if (bufW <= 0 || bufH <= 0) return Pair(0, 0)
+        ): Pair<Int, Int> =
+            ColorEngineMath.mapCoordinateToCurrentBuffer(x, y, refW, refH, refRot, bufW, bufH, bufRot)
 
-            val srcW = if (refW > 0) refW else bufW
-            val srcH = if (refH > 0) refH else bufH
+        private fun elapsedMsSince(startNanos: Long): Long =
+            ((System.nanoTime() - startNanos) / 1_000_000L).coerceAtLeast(0L)
 
-            val rotDiff = ((bufRot - refRot) % 4 + 4) % 4
-            val mappedX: Int
-            val mappedY: Int
+        private fun updatePickerFrameCache(img: Image) {
+            try {
+                val planes = img.planes
+                if (planes.isEmpty()) return
+                val plane = planes[0]
+                val buf = plane.buffer
+                val size = buf.limit()
+                val w = img.width
+                val h = img.height
+                val rs = plane.rowStride
+                val ps = plane.pixelStride
+                if (w <= 0 || h <= 0 || rs <= 0 || ps <= 0 || size <= 0) return
 
-            when (rotDiff) {
-                1 -> {
-                    mappedX = ((safeY.toLong() * bufW) / srcH).toInt()
-                    mappedY = (((srcW - 1 - safeX).coerceAtLeast(0).toLong() * bufH) / srcW).toInt()
+                synchronized(pickerCacheLock) {
+                    val existing = pickerFrameCache
+                    val targetArray = if (existing != null && existing.data.size == size) {
+                        existing.data
+                    } else {
+                        ByteArray(size)
+                    }
+                    val dup = buf.duplicate()
+                    dup.position(0)
+                    dup.limit(size)
+                    dup.get(targetArray, 0, size)
+                    pickerFrameCache = PickerFrameSnapshot(targetArray, w, h, rs, ps)
                 }
-                3 -> {
-                    mappedX = (((srcH - 1 - safeY).coerceAtLeast(0).toLong() * bufW) / srcH).toInt()
-                    mappedY = ((safeX.toLong() * bufH) / srcW).toInt()
-                }
-                2 -> {
-                    mappedX = (((srcW - 1 - safeX).coerceAtLeast(0).toLong() * bufW) / srcW).toInt()
-                    mappedY = (((srcH - 1 - safeY).coerceAtLeast(0).toLong() * bufH) / srcH).toInt()
-                }
-                else -> {
-                    mappedX = ((safeX.toLong() * bufW) / srcW).toInt()
-                    mappedY = ((safeY.toLong() * bufH) / srcH).toInt()
-                }
-            }
-
-            return Pair(
-                mappedX.coerceIn(0, bufW - 1),
-                mappedY.coerceIn(0, bufH - 1)
-            )
+            } catch (_: Throwable) {}
         }
 
-        private fun mapRadiusToCurrentBuffer(
-            radius: Int,
-            refW: Int,
-            refH: Int,
-            bufW: Int,
-            bufH: Int
-        ): Int {
-            val srcMin = minOf(if (refW > 0) refW else bufW, if (refH > 0) refH else bufH).coerceAtLeast(1)
-            val dstMin = minOf(bufW, bufH).coerceAtLeast(1)
-            return ((radius.toLong() * dstMin) / srcMin).toInt().coerceIn(1, 600)
-        }
-
-        private fun acquireFreshImageLocked(): Image? {
-            val reader = synchronized(stateLock) { imageReader } ?: return null
-            return try {
-                reader.acquireLatestImage()
-            } catch (_: Throwable) {
-                null
+        private fun readFromPickerFrameCache(x: Int, y: Int, expectedW: Int, expectedH: Int): String? {
+            synchronized(pickerCacheLock) {
+                val snap = pickerFrameCache ?: return null
+                if (expectedW > 0 && expectedH > 0 && (snap.width != expectedW || snap.height != expectedH)) {
+                    return null
+                }
+                return ColorEngineMath.readRgbHexFromByteArray(
+                    data = snap.data,
+                    width = snap.width,
+                    height = snap.height,
+                    rowStride = snap.rowStride,
+                    pixelStride = snap.pixelStride,
+                    x = x,
+                    y = y
+                )
             }
         }
 
@@ -394,371 +635,174 @@ class ScreenCaptureService : Service() {
                 if (planes.isEmpty()) return null
                 val plane = planes[0]
                 val buf = plane.buffer
-                val w = img.width
-                val h = img.height
-                val rs = plane.rowStride
-                val ps = plane.pixelStride
-                if (w <= 0 || h <= 0 || rs <= 0 || ps <= 0) return null
-
-                val px = x.coerceIn(0, w - 1)
-                val py = y.coerceIn(0, h - 1)
-                val off = py * rs + px * ps
-                val limit = buf.limit()
-                if (off < 0 || off + 2 >= limit) return null
-
-                buf.order(ByteOrder.LITTLE_ENDIAN)
-                val r: Int
-                val g: Int
-                val b: Int
-                if (off + 3 < limit) {
-                    val pixel = buf.getInt(off)
-                    r = pixel and 0xFF
-                    g = (pixel ushr 8) and 0xFF
-                    b = (pixel ushr 16) and 0xFF
-                } else {
-                    r = buf.get(off).toInt() and 0xFF
-                    g = buf.get(off + 1).toInt() and 0xFF
-                    b = buf.get(off + 2).toInt() and 0xFF
-                }
-                val rgb = (r shl 16) or (g shl 8) or b
-                String.format("#%06X", rgb)
+                ColorEngineMath.readRgbHexFromBuffer(
+                    buf = buf,
+                    limit = buf.limit(),
+                    width = img.width,
+                    height = img.height,
+                    rowStride = plane.rowStride,
+                    pixelStride = plane.pixelStride,
+                    x = x,
+                    y = y
+                )
             } catch (_: Throwable) {
                 null
             }
         }
 
-        private fun evaluateRoiOnce(
-            image: Image,
-            useColor1: Boolean,
-            useColor2: Boolean,
-            colorLogic: Int,
-            cx1: Int, cy1: Int, rgb1: Int,
-            cx2: Int, cy2: Int, rgb2: Int,
-            radius: Int,
-            step: Int,
-            tolerance: Int,
-            minMatches: Int
-        ): EvalOutcome {
-            val planes = try { image.planes } catch (_: Throwable) { null }
-            if (planes == null || planes.isEmpty()) {
-                return EvalOutcome(EvalStatus.ERR_CAPTURE_FAILED, 0, "EMPTY_PLANES")
-            }
-            val plane = planes[0]
-            val buf = plane.buffer
+        /**
+         * Memicu penyegaran SurfaceFlinger super-ringan (overlay 1x1 piksel alpha 1/255 selama 24 ms)
+         * khusus saat layar 100% statis dan belum ada frame masuk, tanpa pernah mengaktifkan polling idle.
+         */
+        private fun triggerCompositorNudge(avoidTopLeft: Boolean) {
+            val svc = serviceInstance ?: return
+            val ctx = svc.applicationContext
+            if (!Settings.canDrawOverlays(ctx)) return
 
-            val w = image.width
-            val h = image.height
-            val rs = plane.rowStride
-            val ps = plane.pixelStride
-            if (w <= 0 || h <= 0 || rs <= 0 || ps <= 0) {
-                return EvalOutcome(EvalStatus.ERR_CAPTURE_FAILED, 0, "INVALID_STRIDE")
-            }
+            val now = SystemClock.uptimeMillis()
+            val prev = lastNudgeUptimeMs.get()
+            if (now - prev < NUDGE_COOLDOWN_MS) return
+            if (!lastNudgeUptimeMs.compareAndSet(prev, now)) return
 
-            buf.order(ByteOrder.LITTLE_ENDIAN)
-            val limit = buf.limit()
-
-            // Jalur cepat: Mode 1 dengan koordinat sama dipindai dalam satu sapuan (single-pass)
-            if (useColor1 && useColor2 && cx1 == cx2 && cy1 == cy2) {
-                val both = countMatchesDualSameBoxRowMajor(
-                    buf, limit, w, h, rs, ps,
-                    cx1, cy1, radius, step,
-                    rgb1, rgb2, tolerance, minMatches, colorLogic
-                )
-                val matched = if (colorLogic == LOGIC_OR) {
-                    both.first >= minMatches || both.second >= minMatches
+            mainHandler.post {
+                val wm = ctx.getSystemService(Context.WINDOW_SERVICE) as? WindowManager ?: return@post
+                val overlayType = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                    WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
                 } else {
-                    both.first >= minMatches && both.second >= minMatches
+                    @Suppress("DEPRECATION")
+                    WindowManager.LayoutParams.TYPE_PHONE
                 }
-                val count = if (colorLogic == LOGIC_OR) {
-                    maxOf(both.first, both.second)
-                } else {
-                    minOf(both.first, both.second)
-                }
-                return if (matched) {
-                    EvalOutcome(EvalStatus.MATCHED, count, "MATCHED")
-                } else {
-                    EvalOutcome(EvalStatus.NOT_MATCHED, count, "NOT_MATCHED")
-                }
-            }
 
-            val count1 = if (useColor1) {
-                val c = countMatchesInBoxRowMajor(buf, limit, w, h, rs, ps, cx1, cy1, radius, step, rgb1, tolerance, minMatches)
-                if (useColor2 && colorLogic == LOGIC_AND && c < minMatches) {
-                    return EvalOutcome(EvalStatus.NOT_MATCHED, c, "NOT_MATCHED")
+                val nudgeView = View(ctx).apply {
+                    setBackgroundColor(0x01000000)
                 }
-                if (useColor2 && colorLogic == LOGIC_OR && c >= minMatches) {
-                    return EvalOutcome(EvalStatus.MATCHED, c, "MATCHED")
-                }
-                c
-            } else {
-                0
-            }
 
-            val count2 = if (useColor2) {
-                countMatchesInBoxRowMajor(buf, limit, w, h, rs, ps, cx2, cy2, radius, step, rgb2, tolerance, minMatches)
-            } else {
-                0
-            }
-
-            val matched = when {
-                useColor1 && useColor2 -> {
-                    if (colorLogic == LOGIC_OR) {
-                        count1 >= minMatches || count2 >= minMatches
+                val params = WindowManager.LayoutParams(
+                    1,
+                    1,
+                    overlayType,
+                    WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                        WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE or
+                        WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL or
+                        WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
+                    PixelFormat.TRANSLUCENT
+                ).apply {
+                    gravity = if (avoidTopLeft) {
+                        Gravity.BOTTOM or Gravity.END
                     } else {
-                        count1 >= minMatches && count2 >= minMatches
+                        Gravity.TOP or Gravity.START
                     }
+                    x = 0
+                    y = 0
                 }
-                useColor1 -> count1 >= minMatches
-                useColor2 -> count2 >= minMatches
-                else -> false
-            }
 
-            val totalMatched = when {
-                useColor1 && useColor2 -> if (colorLogic == LOGIC_OR) maxOf(count1, count2) else minOf(count1, count2)
-                useColor1 -> count1
-                else -> count2
-            }
+                val added = try {
+                    wm.addView(nudgeView, params)
+                    true
+                } catch (_: Throwable) {
+                    false
+                }
 
-            return if (matched) {
-                EvalOutcome(EvalStatus.MATCHED, totalMatched, "MATCHED")
-            } else {
-                EvalOutcome(EvalStatus.NOT_MATCHED, totalMatched, "NOT_MATCHED")
+                if (added) {
+                    mainHandler.postDelayed({
+                        try {
+                            wm.removeViewImmediate(nudgeView)
+                        } catch (_: Throwable) {
+                            try { wm.removeView(nudgeView) } catch (_: Throwable) {}
+                        }
+                    }, NUDGE_REMOVE_DELAY_MS)
+                }
             }
         }
 
-        private fun isColorMatch(
-            r: Int, g: Int, b: Int,
-            tr: Int, tg: Int, tb: Int,
-            rMin: Int, rMax: Int,
-            gMin: Int, gMax: Int,
-            bMin: Int, bMax: Int,
-            maxDistSq: Int
-        ): Boolean {
-            if (r !in rMin..rMax || g !in gMin..gMax || b !in bMin..bMax) return false
-            val dr = r - tr
-            val dg = g - tg
-            val db = b - tb
-            return (dr * dr + dg * dg + db * db) <= maxDistSq
-        }
-
-        private fun countMatchesDualSameBoxRowMajor(
-            buf: ByteBuffer,
-            limit: Int,
-            width: Int,
-            height: Int,
-            rowStride: Int,
-            pixelStride: Int,
-            centerX: Int,
-            centerY: Int,
-            radius: Int,
-            step: Int,
-            targetRgb1: Int,
-            targetRgb2: Int,
-            tolerance: Int,
-            minMatches: Int,
-            colorLogic: Int
-        ): Pair<Int, Int> {
-            val tr1 = (targetRgb1 ushr 16) and 0xFF
-            val tg1 = (targetRgb1 ushr 8) and 0xFF
-            val tb1 = targetRgb1 and 0xFF
-
-            val tr2 = (targetRgb2 ushr 16) and 0xFF
-            val tg2 = (targetRgb2 ushr 8) and 0xFF
-            val tb2 = targetRgb2 and 0xFF
-
-            val rMin1 = tr1 - tolerance; val rMax1 = tr1 + tolerance
-            val gMin1 = tg1 - tolerance; val gMax1 = tg1 + tolerance
-            val bMin1 = tb1 - tolerance; val bMax1 = tb1 + tolerance
-
-            val rMin2 = tr2 - tolerance; val rMax2 = tr2 + tolerance
-            val gMin2 = tg2 - tolerance; val gMax2 = tg2 + tolerance
-            val bMin2 = tb2 - tolerance; val bMax2 = tb2 + tolerance
-
-            val left = (centerX - radius).coerceIn(0, width - 1)
-            val right = (centerX + radius).coerceIn(0, width - 1)
-            val top = (centerY - radius).coerceIn(0, height - 1)
-            val bottom = (centerY + radius).coerceIn(0, height - 1)
-
-            val maxDistSq = tolerance * tolerance
-
-            var m1 = 0
-            var m2 = 0
-            var y = top
-            while (y <= bottom) {
-                val rowBase = y * rowStride
-                var x = left
-                while (x <= right) {
-                    val off = rowBase + x * pixelStride
-                    if (off >= 0 && off + 2 < limit) {
-                        val r: Int
-                        val g: Int
-                        val b: Int
-                        if (off + 3 < limit) {
-                            val pixel = buf.getInt(off)
-                            r = pixel and 0xFF
-                            g = (pixel ushr 8) and 0xFF
-                            b = (pixel ushr 16) and 0xFF
-                        } else {
-                            r = buf.get(off).toInt() and 0xFF
-                            g = buf.get(off + 1).toInt() and 0xFF
-                            b = buf.get(off + 2).toInt() and 0xFF
-                        }
-
-                        if (isColorMatch(r, g, b, tr1, tg1, tb1, rMin1, rMax1, gMin1, gMax1, bMin1, bMax1, maxDistSq)) {
-                            m1++
-                        }
-                        if (isColorMatch(r, g, b, tr2, tg2, tb2, rMin2, rMax2, gMin2, gMax2, bMin2, bMax2, maxDistSq)) {
-                            m2++
-                        }
-
-                        if (colorLogic == LOGIC_OR && (m1 >= minMatches || m2 >= minMatches)) {
-                            return Pair(m1, m2)
-                        }
-                        if (colorLogic == LOGIC_AND && m1 >= minMatches && m2 >= minMatches) {
-                            return Pair(m1, m2)
-                        }
-                    }
-                    if (x == right) {
-                        x = right + 1
-                    } else {
-                        val nextX = x + step
-                        x = if (nextX > right) right else nextX
-                    }
-                }
-                if (y == bottom) {
-                    y = bottom + 1
-                } else {
-                    val nextY = y + step
-                    y = if (nextY > bottom) bottom else nextY
-                }
+        private fun isSessionRetired(session: ReaderSession): Boolean {
+            synchronized(stateLock) {
+                return session.retired || session.closed
             }
-            return Pair(m1, m2)
         }
 
-        private fun countMatchesInBoxRowMajor(
-            buf: ByteBuffer,
-            limit: Int,
-            width: Int,
-            height: Int,
-            rowStride: Int,
-            pixelStride: Int,
-            centerX: Int,
-            centerY: Int,
-            radius: Int,
-            step: Int,
-            targetRgb: Int,
-            tolerance: Int,
-            minMatches: Int
-        ): Int {
-            val tr = (targetRgb ushr 16) and 0xFF
-            val tg = (targetRgb ushr 8) and 0xFF
-            val tb = targetRgb and 0xFF
-
-            val rMin = tr - tolerance
-            val rMax = tr + tolerance
-            val gMin = tg - tolerance
-            val gMax = tg + tolerance
-            val bMin = tb - tolerance
-            val bMax = tb + tolerance
-
-            val left = (centerX - radius).coerceIn(0, width - 1)
-            val right = (centerX + radius).coerceIn(0, width - 1)
-            val top = (centerY - radius).coerceIn(0, height - 1)
-            val bottom = (centerY + radius).coerceIn(0, height - 1)
-
-            val maxDistSq = tolerance * tolerance
-
-            var matches = 0
-            var y = top
-            while (y <= bottom) {
-                val rowBase = y * rowStride
-                var x = left
-                while (x <= right) {
-                    val off = rowBase + x * pixelStride
-                    if (off >= 0 && off + 2 < limit) {
-                        val r: Int
-                        val g: Int
-                        val b: Int
-                        if (off + 3 < limit) {
-                            val pixel = buf.getInt(off)
-                            r = pixel and 0xFF
-                            g = (pixel ushr 8) and 0xFF
-                            b = (pixel ushr 16) and 0xFF
-                        } else {
-                            r = buf.get(off).toInt() and 0xFF
-                            g = buf.get(off + 1).toInt() and 0xFF
-                            b = buf.get(off + 2).toInt() and 0xFF
-                        }
-
-                        if (isColorMatch(r, g, b, tr, tg, tb, rMin, rMax, gMin, gMax, bMin, bMax, maxDistSq)) {
-                            matches++
-                            if (matches >= minMatches) {
-                                return matches
-                            }
-                        }
-                    }
-                    if (x == right) {
-                        x = right + 1
-                    } else {
-                        val nextX = x + step
-                        x = if (nextX > right) right else nextX
-                    }
-                }
-                if (y == bottom) {
-                    y = bottom + 1
-                } else {
-                    val nextY = y + step
-                    y = if (nextY > bottom) bottom else nextY
-                }
+        private fun tryAcquireLatestImage(session: ReaderSession): Image? {
+            if (isSessionRetired(session)) return null
+            return try {
+                session.reader.acquireLatestImage()
+            } catch (_: Throwable) {
+                null
             }
-            return matches
         }
 
-        private fun attachReaderLocked(maxImages: Int): ImageReader? {
+        private fun ensureCurrentSessionLocked(maxImages: Int): ReaderSession? {
             val vd = virtualDisplay ?: return null
             if (mediaProjection == null) return null
             val w = screenWidth
             val h = screenHeight
             if (w <= 0 || h <= 0) return null
 
-            var reader = imageReader
-            if (reader == null) {
-                reader = ImageReader.newInstance(w, h, PixelFormat.RGBA_8888, maxImages)
-                reader.setOnImageAvailableListener(frameAvailableListener, frameHandler)
-                imageReader = reader
-                try {
-                    vd.setSurface(reader.surface)
-                } catch (_: Throwable) {
-                    imageReader = null
-                    try { reader.close() } catch (_: Throwable) {}
-                    return null
+            val existing = currentSession
+            if (existing != null && !existing.retired && !existing.closed) {
+                return existing
+            }
+
+            val reader = try {
+                ImageReader.newInstance(w, h, PixelFormat.RGBA_8888, maxImages)
+            } catch (_: Throwable) {
+                return null
+            }
+
+            reader.setOnImageAvailableListener(frameAvailableListener, frameHandler)
+            val created = ReaderSession(++sessionGenCounter, reader)
+            currentSession = created
+
+            return try {
+                vd.setSurface(reader.surface)
+                created
+            } catch (_: Throwable) {
+                currentSession = null
+                created.retired = true
+                created.closeLocked()
+                null
+            }
+        }
+
+        private fun acquireSessionForOpLocked(maxImages: Int): ReaderSession? {
+            val session = ensureCurrentSessionLocked(maxImages) ?: return null
+            session.inFlightOps++
+            return session
+        }
+
+        private fun releaseSessionForOp(session: ReaderSession) {
+            synchronized(stateLock) {
+                if (session.inFlightOps > 0) {
+                    session.inFlightOps--
+                }
+                if (session.inFlightOps <= 0) {
+                    session.inFlightOps = 0
+                    if (session.retired) {
+                        session.closeLocked()
+                    } else if (session === currentSession && !pickerHoldsReader) {
+                        retireCurrentSessionLocked()
+                    }
                 }
             }
-            return reader
         }
 
-        private fun releaseReaderLocked() {
-            if (activeReadersCount > 0) {
-                activeReadersCount--
-            }
-            if (activeReadersCount <= 0 && !pickerHoldsReader) {
-                activeReadersCount = 0
-                detachAndCloseReaderLocked()
-            }
-        }
-
-        private fun detachAndCloseReaderLocked() {
+        private fun retireCurrentSessionLocked() {
             try { virtualDisplay?.setSurface(null) } catch (_: Throwable) {}
-            val reader = imageReader
-            imageReader = null
-            if (reader != null) {
-                try { reader.setOnImageAvailableListener(null, null) } catch (_: Throwable) {}
-                try { reader.close() } catch (_: Throwable) {}
+            val session = currentSession
+            currentSession = null
+            if (session != null) {
+                session.retired = true
+                try { session.reader.setOnImageAvailableListener(null, null) } catch (_: Throwable) {}
+                if (session.inFlightOps <= 0) {
+                    session.closeLocked()
+                }
             }
         }
     }
 
     private var displayManager: DisplayManager? = null
+    private var pickerHost: PickerOverlayHost? = null
+    private val userInitiatedStop = AtomicBoolean(false)
+
     private val displayListener = object : DisplayManager.DisplayListener {
         override fun onDisplayAdded(displayId: Int) {}
         override fun onDisplayRemoved(displayId: Int) {}
@@ -771,15 +815,31 @@ class ScreenCaptureService : Service() {
 
     override fun onCreate() {
         super.onCreate()
-        appContextRef = applicationContext
+        serviceInstance = this
+        userInitiatedStop.set(false)
         displayManager = getSystemService(Context.DISPLAY_SERVICE) as? DisplayManager
         displayManager?.registerDisplayListener(displayListener, mainHandler)
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        if (intent?.action == ACTION_STOP_SERVICE) {
-            shutdownServiceCompletely()
-            return START_NOT_STICKY
+        when (intent?.action) {
+            ACTION_STOP_SERVICE -> {
+                userInitiatedStop.set(true)
+                hidePickerOverlayInternal()
+                shutdownServiceCompletely()
+                return START_NOT_STICKY
+            }
+            ACTION_SHOW_PICKER -> {
+                showPickerOverlayInternal()
+                return START_NOT_STICKY
+            }
+            ACTION_HIDE_PICKER -> {
+                hidePickerOverlayInternal()
+                if (!isReady()) {
+                    stopSelf()
+                }
+                return START_NOT_STICKY
+            }
         }
 
         val resultCode = intent?.getIntExtra(EXTRA_RESULT_CODE, Activity.RESULT_CANCELED)
@@ -792,16 +852,20 @@ class ScreenCaptureService : Service() {
         }
 
         if (resultCode == Activity.RESULT_OK && data != null) {
+            userInitiatedStop.set(false)
+            cancelRevokedAlertNotification()
             try {
                 startForegroundNotification()
                 val ok = startProjection(resultCode, data)
                 if (!ok) {
+                    userInitiatedStop.set(true)
                     shutdownServiceCompletely()
                 }
             } catch (_: Throwable) {
+                userInitiatedStop.set(true)
                 shutdownServiceCompletely()
             }
-        } else if (!isReady()) {
+        } else if (!isReady() && !isOverlayShowingInternal()) {
             stopSelf()
         }
 
@@ -811,6 +875,29 @@ class ScreenCaptureService : Service() {
     override fun onConfigurationChanged(newConfig: Configuration) {
         super.onConfigurationChanged(newConfig)
         syncDisplayMetrics()
+    }
+
+    private fun isOverlayShowingInternal(): Boolean {
+        return pickerHost?.isShowing() == true
+    }
+
+    private fun showPickerOverlayInternal() {
+        mainHandler.post {
+            val host = pickerHost ?: pickerHostFactory?.invoke(this)?.also { pickerHost = it }
+            if (host != null) {
+                try {
+                    host.show(this)
+                } catch (_: Throwable) {}
+            }
+        }
+    }
+
+    private fun hidePickerOverlayInternal() {
+        mainHandler.post {
+            try {
+                pickerHost?.hide()
+            } catch (_: Throwable) {}
+        }
     }
 
     private fun readDisplayMetrics(): Pair<Pair<Int, Int>, Pair<Int, Int>> {
@@ -850,29 +937,39 @@ class ScreenCaptureService : Service() {
 
     private fun applyResize(newW: Int, newH: Int, newDpi: Int, newRot: Int) {
         if (newW <= 0 || newH <= 0) return
+        var changed = false
         synchronized(stateLock) {
             val vd = virtualDisplay ?: return
             if (newW == screenWidth && newH == screenHeight && newDpi == screenDensity && newRot == screenRotation) {
                 return
             }
+            changed = true
             screenWidth = newW
             screenHeight = newH
             screenDensity = newDpi
             screenRotation = newRot
 
-            val hadReader = (imageReader != null)
-            val prevCount = activeReadersCount
-            if (hadReader) {
-                detachAndCloseReaderLocked()
+            clearPickerFrameCache()
+            val hadSession = (currentSession != null)
+            if (hadSession) {
+                retireCurrentSessionLocked()
             }
+
             try {
                 vd.resize(newW, newH, newDpi)
             } catch (_: Throwable) {}
 
-            if (hadReader && (pickerHoldsReader || prevCount > 0)) {
-                if (attachReaderLocked(maxImages = 2) != null) {
-                    activeReadersCount = maxOf(prevCount, if (pickerHoldsReader) 1 else 0)
-                }
+            if (pickerHoldsReader) {
+                ensureCurrentSessionLocked(maxImages = 2)
+            }
+        }
+
+        if (changed) {
+            synchronized(frameLock) {
+                frameLock.notifyAll()
+            }
+            mainHandler.post {
+                try { pickerHost?.onDisplayChanged() } catch (_: Throwable) {}
             }
         }
     }
@@ -896,14 +993,21 @@ class ScreenCaptureService : Service() {
 
         val cb = object : MediaProjection.Callback() {
             override fun onStop() {
+                val revokedBySystem = !userInitiatedStop.get()
+                if (revokedBySystem) {
+                    showRevokedAlertNotification()
+                }
+                hidePickerOverlayInternal()
                 shutdownServiceCompletely()
             }
 
             override fun onCapturedContentResize(width: Int, height: Int) {
                 val (_, metaNow) = readDisplayMetrics()
-                val currentDpi = metaNow.first
-                val currentRot = metaNow.second
-                applyResize(width, height, currentDpi, currentRot)
+                applyResize(width, height, metaNow.first, metaNow.second)
+            }
+
+            override fun onCapturedContentVisibilityChanged(isVisible: Boolean) {
+                capturedContentVisible = isVisible
             }
         }
         projection.registerCallback(cb, handler)
@@ -927,6 +1031,7 @@ class ScreenCaptureService : Service() {
             screenHeight = h
             screenDensity = dpi
             screenRotation = rot
+            capturedContentVisible = true
             frameThread = thread
             frameHandler = handler
             projectionCallback = cb
@@ -934,24 +1039,19 @@ class ScreenCaptureService : Service() {
             virtualDisplay = vd
 
             if (pickerActiveFlag && !pickerHoldsReader) {
-                if (attachReaderLocked(maxImages = 2) != null) {
-                    activeReadersCount++
+                if (ensureCurrentSessionLocked(maxImages = 2) != null) {
                     pickerHoldsReader = true
                 }
             }
         }
+        notifyEngineStateChanged(true)
         return true
     }
 
     private fun shutdownServiceCompletely() {
         stopProjection()
         try {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
-                stopForeground(STOP_FOREGROUND_REMOVE)
-            } else {
-                @Suppress("DEPRECATION")
-                stopForeground(true)
-            }
+            stopForeground(STOP_FOREGROUND_REMOVE)
         } catch (_: Throwable) {}
         stopSelf()
     }
@@ -961,11 +1061,13 @@ class ScreenCaptureService : Service() {
         val vdToRelease: VirtualDisplay?
         val mpToStop: MediaProjection?
         val cbToUnregister: MediaProjection.Callback?
+        val wasReady: Boolean
 
         synchronized(stateLock) {
-            activeReadersCount = 0
+            wasReady = (mediaProjection != null && virtualDisplay != null)
             pickerHoldsReader = false
-            detachAndCloseReaderLocked()
+            clearPickerFrameCache()
+            retireCurrentSessionLocked()
 
             vdToRelease = virtualDisplay
             virtualDisplay = null
@@ -988,6 +1090,10 @@ class ScreenCaptureService : Service() {
         }
         try { mpToStop?.stop() } catch (_: Throwable) {}
         try { threadToQuit?.quitSafely() } catch (_: Throwable) {}
+
+        if (wasReady) {
+            notifyEngineStateChanged(false)
+        }
     }
 
     private fun startForegroundNotification() {
@@ -1018,10 +1124,60 @@ class ScreenCaptureService : Service() {
         }
     }
 
+    private fun showRevokedAlertNotification() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            val granted = ContextCompat.checkSelfPermission(
+                this,
+                Manifest.permission.POST_NOTIFICATIONS
+            ) == PackageManager.PERMISSION_GRANTED
+            if (!granted) return
+        }
+
+        try {
+            val nm = getSystemService(NotificationManager::class.java) ?: return
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                val alertChannel = NotificationChannel(
+                    ALERT_CHANNEL_ID,
+                    "Peringatan Status Mesin",
+                    NotificationManager.IMPORTANCE_DEFAULT
+                )
+                nm.createNotificationChannel(alertChannel)
+            }
+
+            val launchIntent = Intent(this, MainActivity::class.java).apply {
+                flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP
+            }
+            val piFlags = PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+            val pendingIntent = PendingIntent.getActivity(this, 100, launchIntent, piFlags)
+
+            val alertNotif = NotificationCompat.Builder(this, ALERT_CHANNEL_ID)
+                .setContentTitle("FastAuto Engine Dihentikan Sistem")
+                .setContentText("Izin rekam layar dicabut OS. Ketuk untuk mengaktifkan ulang.")
+                .setSmallIcon(android.R.drawable.stat_sys_warning)
+                .setPriority(NotificationCompat.PRIORITY_DEFAULT)
+                .setAutoCancel(true)
+                .setContentIntent(pendingIntent)
+                .build()
+
+            nm.notify(ALERT_NOTIFICATION_ID, alertNotif)
+        } catch (_: Throwable) {}
+    }
+
+    private fun cancelRevokedAlertNotification() {
+        try {
+            getSystemService(NotificationManager::class.java)?.cancel(ALERT_NOTIFICATION_ID)
+        } catch (_: Throwable) {}
+    }
+
     override fun onDestroy() {
+        userInitiatedStop.set(true)
         try { displayManager?.unregisterDisplayListener(displayListener) } catch (_: Throwable) {}
+        hidePickerOverlayInternal()
+        pickerHost = null
         stopProjection()
-        appContextRef = null
+        if (serviceInstance === this) {
+            serviceInstance = null
+        }
         super.onDestroy()
     }
 
