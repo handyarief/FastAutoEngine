@@ -1,33 +1,21 @@
 name: Build FastAuto APK
 
 on:
-  push:
-    branches: [ "main", "master" ]
-    paths-ignore:
-      - 'revisi_*.zip'
-      - '**.md'
-  workflow_run:
-    workflows: [ "Auto Unpack Revisi ZIP" ]
-    types:
-      - completed
   workflow_dispatch:
 
 permissions:
   contents: read
 
 concurrency:
-  group: build-apk-${{ github.event.workflow_run.head_branch || github.ref_name }}
+  group: build-apk-${{ github.ref_name }}
   cancel-in-progress: true
 
 jobs:
   build:
-    if: ${{ github.event_name != 'workflow_run' || github.event.workflow_run.conclusion == 'success' }}
     runs-on: ubuntu-latest
     steps:
       - name: Checkout Kode
         uses: actions/checkout@v4
-        with:
-          ref: ${{ github.event.workflow_run.head_branch || github.ref_name }}
 
       - name: Siapkan JDK 17
         uses: actions/setup-java@v4
