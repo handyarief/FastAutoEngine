@@ -11,8 +11,28 @@ android {
         applicationId "com.fastauto.engine"
         minSdk 24
         targetSdk 34
-        versionCode 2
-        versionName "2.0"
+        versionCode 3
+        versionName "3.0"
+    }
+
+    def releaseKeystoreFile = file("release.jks")
+    def releaseStorePass = System.getenv("RELEASE_STORE_PASSWORD")
+    def releaseKeyAlias = System.getenv("RELEASE_KEY_ALIAS")
+    def releaseKeyPass = System.getenv("RELEASE_KEY_PASSWORD")
+    def hasReleaseKeystore = releaseKeystoreFile.exists() &&
+            releaseStorePass != null && !releaseStorePass.isEmpty() &&
+            releaseKeyAlias != null && !releaseKeyAlias.isEmpty() &&
+            releaseKeyPass != null && !releaseKeyPass.isEmpty()
+
+    if (hasReleaseKeystore) {
+        signingConfigs {
+            release {
+                storeFile releaseKeystoreFile
+                storePassword releaseStorePass
+                keyAlias releaseKeyAlias
+                keyPassword releaseKeyPass
+            }
+        }
     }
 
     buildTypes {
@@ -23,8 +43,9 @@ android {
             minifyEnabled true
             shrinkResources true
             proguardFiles getDefaultProguardFile('proguard-android-optimize.txt'), 'proguard-rules.pro'
-            // Memastikan APK hasil GitHub Actions langsung dapat dipasang tanpa keystore tambahan
-            signingConfig signingConfigs.debug
+            // Signing hibrida: pakai release keystore dari GitHub Secrets jika tersedia,
+            // atau fallback otomatis ke debug signing agar build tidak pernah gagal.
+            signingConfig hasReleaseKeystore ? signingConfigs.release : signingConfigs.debug
         }
     }
 
@@ -36,9 +57,16 @@ android {
     kotlinOptions {
         jvmTarget = '17'
     }
+
+    testOptions {
+        unitTests.returnDefaultValues = true
+    }
 }
 
 dependencies {
     implementation 'androidx.core:core-ktx:1.12.0'
     implementation 'androidx.appcompat:appcompat:1.6.1'
+
+    // Hanya untuk verifikasi unit test saat build (0 byte masuk ke APK)
+    testImplementation 'junit:junit:4.13.2'
 }
