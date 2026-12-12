@@ -1,0 +1,103 @@
+name: Auto Unpack Revisi ZIP
+
+on:
+  push:
+    branches: [ "main", "master" ]
+    paths:
+      - 'revisi_masuk/*.zip'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: process-revisi-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  unpack:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout Repositori
+        uses: actions/checkout@v4
+
+      - name: Ekstrak ZIP Revisi & Hapus Arsip
+        run: |
+          python3 - <<'PY'
+          import glob
+          import os
+          import stat
+          import sys
+          import zipfile
+
+          zips = sorted(glob.glob("revisi_masuk/*.zip"))
+          if not zips:
+              print("Tidak ada file ZIP di revisi_masuk/.")
+              sys.exit(0)
+
+          repo_root = os.path.realpath(".")
+          processed = []
+
+          for zpath in zips:
+              print(f"Memproses arsip: {zpath}")
+              with zipfile.ZipFile(zpath, "r") as zf:
+                  for info in zf.infolist():
+                      raw_name = info.filename.replace("\\", "/")
+                      if not raw_name or raw_name.endswith("/"):
+                          continue
+
+                      # Tolak symlink di dalam ZIP
+                      mode = (info.external_attr >> 16) & 0o170000
+                      if mode == stat.S_IFLNK:
+                          raise RuntimeError(f"Symlink dilarang di dalam ZIP: {raw_name}")
+
+                      # Validasi keamanan jalur (Anti Zip-Slip & proteksi workflow)
+                      norm = os.path.normpath(raw_name)
+                      if (
+                          raw_name.startswith("/")
+                          or norm == "."
+                          or norm.startswith("..")
+                          or "/../" in f"/{norm}/"
+                      ):
+                          raise RuntimeError(f"Jalur tidak aman terdeteksi: {raw_name}")
+
+                      if norm == ".github/workflows" or norm.startswith(".github/workflows/"):
+                          raise RuntimeError(f"Dilarang mengubah workflow lewat ZIP: {raw_name}")
+
+                      if norm == "revisi_masuk" or norm.startswith("revisi_masuk/"):
+                          raise RuntimeError(f"Dilarang mengekstrak ke folder revisi_masuk: {raw_name}")
+
+                      target = os.path.realpath(os.path.join(repo_root, norm))
+                      if not target.startswith(repo_root + os.sep):
+                          raise RuntimeError(f"Target keluar dari root repositori: {raw_name}")
+
+                      os.makedirs(os.path.dirname(target), exist_ok=True)
+                      with zf.open(info, "r") as src, open(target, "wb") as dst:
+                          dst.write(src.read())
+                      print(f"  -> Timpa: {norm}")
+
+              os.remove(zpath)
+              processed.append(os.path.basename(zpath))
+
+          # Pertahankan folder revisi_masuk agar selalu muncul di GitHub Web
+          os.makedirs("revisi_masuk", exist_ok=True)
+          gitkeep = os.path.join("revisi_masuk", ".gitkeep")
+          if not os.path.exists(gitkeep):
+              with open(gitkeep, "w", encoding="utf-8") as f:
+                  f.write("")
+
+          with open(os.environ["GITHUB_ENV"], "a", encoding="utf-8") as envf:
+              envf.write(f"PROCESSED_ZIPS={', '.join(processed)}\n")
+          PY
+
+      - name: Commit & Push Hasil Ekstraksi
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -A
+          if git diff --cached --quiet; then
+            echo "Tidak ada perubahan yang perlu di-commit."
+            exit 0
+          fi
+          git commit -m "chore(revisi): auto-unpack ${PROCESSED_ZIPS:-zip}"
+          git push
