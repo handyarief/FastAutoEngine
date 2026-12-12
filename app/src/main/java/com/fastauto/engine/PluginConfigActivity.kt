@@ -7,13 +7,17 @@ import android.graphics.drawable.GradientDrawable
 import android.hardware.display.DisplayManager
 import android.os.Build
 import android.os.Bundle
+import android.text.Editable
 import android.text.InputType
+import android.text.TextWatcher
 import android.util.DisplayMetrics
 import android.view.Display
+import android.view.Gravity
 import android.view.Surface
 import android.view.View
 import android.view.ViewGroup
 import android.view.WindowManager
+import android.widget.AdapterView
 import android.widget.ArrayAdapter
 import android.widget.Button
 import android.widget.CheckBox
@@ -28,26 +32,67 @@ import androidx.core.view.WindowInsetsCompat
 
 class PluginConfigActivity : AppCompatActivity() {
 
+    private data class ScreenRef(
+        val width: Int,
+        val height: Int,
+        val rotation: Int
+    ) {
+        fun formatTag(): String {
+            val deg = ((rotation % 4) + 4) % 4 * 90
+            return "${width}x${height} (${deg}°)"
+        }
+    }
+
     private fun dp(value: Int): Int =
         (value * resources.displayMetrics.density).toInt()
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
 
-        val prefs = getSharedPreferences("fast_auto_prefs", Context.MODE_PRIVATE)
-        val lastX1 = prefs.getInt("picked_x", 540).coerceAtLeast(0)
-        val lastY1 = prefs.getInt("picked_y", 1200).coerceAtLeast(0)
-        val lastHex1 = normalizeHexOrDefault(prefs.getString("picked_hex", "#FF0000"), "#FF0000")
+        val fallbackRef = currentScreenReference()
+        val prefs = getSharedPreferences(FloatingPickerController.PREFS_NAME, Context.MODE_PRIVATE)
 
-        val lastX2 = prefs.getInt("picked_x2", lastX1).coerceAtLeast(0)
-        val lastY2 = prefs.getInt("picked_y2", lastY1).coerceAtLeast(0)
-        val lastHex2 = normalizeHexOrDefault(prefs.getString("picked_hex2", "#00FF00"), "#00FF00")
+        val pickedX1 = prefs.getInt(FloatingPickerController.KEY_X1, 540).coerceAtLeast(0)
+        val pickedY1 = prefs.getInt(FloatingPickerController.KEY_Y1, 1200).coerceAtLeast(0)
+        val pickedHex1 = ColorEngineMath.normalizeHexOrDefault(
+            prefs.getString(FloatingPickerController.KEY_HEX1, "#FF0000"),
+            "#FF0000"
+        )
+        val pickedRef1 = readSlotRefFromPrefs(prefs, slot = 1, fallback = fallbackRef)
+
+        val pickedX2 = prefs.getInt(FloatingPickerController.KEY_X2, pickedX1).coerceAtLeast(0)
+        val pickedY2 = prefs.getInt(FloatingPickerController.KEY_Y2, pickedY1).coerceAtLeast(0)
+        val pickedHex2 = ColorEngineMath.normalizeHexOrDefault(
+            prefs.getString(FloatingPickerController.KEY_HEX2, "#00FF00"),
+            "#00FF00"
+        )
+        val pickedRef2 = readSlotRefFromPrefs(prefs, slot = 2, fallback = pickedRef1)
 
         val oldBundle = try {
             @Suppress("DEPRECATION")
             intent.getBundleExtra(PluginFireReceiver.EXTRA_BUNDLE)
         } catch (_: Throwable) {
             null
+        }
+
+        val oldLegacyRef = readRefFromBundle(
+            bundle = oldBundle,
+            wKey = "refWidth",
+            hKey = "refHeight",
+            rotKey = "refRotation",
+            fallback = null
+        )
+
+        var activeRef1 = if (oldBundle != null) {
+            readRefFromBundle(oldBundle, "refWidth1", "refHeight1", "refRotation1", oldLegacyRef ?: fallbackRef)!!
+        } else {
+            pickedRef1
+        }
+
+        var activeRef2 = if (oldBundle != null) {
+            readRefFromBundle(oldBundle, "refWidth2", "refHeight2", "refRotation2", oldLegacyRef ?: activeRef1)!!
+        } else {
+            pickedRef2
         }
 
         val scroll = ScrollView(this).apply {
@@ -73,20 +118,20 @@ class PluginConfigActivity : AppCompatActivity() {
         }
 
         layout.addView(TextView(this).apply {
-            text = "⚡ Konfigurasi Pemindai Area (One-Shot Opsi A)"
+            text = "⚡ Konfigurasi Pemindai Area (One-Shot V3.0)"
             textSize = 20f
             setTextColor(Color.parseColor("#00E676"))
             setPadding(0, 0, 0, dp(4))
         })
 
         layout.addView(TextView(this).apply {
-            text = "Pastikan blok Automate diset ke Proceed: Immediately. True-Idle saat tidak dipanggil."
+            text = "Pastikan blok Automate diset ke Proceed: Immediately. 100% True-Idle saat tidak dipanggil."
             textSize = 12.5f
             setTextColor(Color.LTGRAY)
             setPadding(0, 0, 0, dp(10))
         })
 
-        // ================= PILIHAN 3 MODE WARNA =================
+        // ================= PILIHAN 3 MODE WARNA (HARD-LOCK) =================
         val modeLabels = arrayOf(
             "Mode 2: Satu Warna (Warna 1 Saja)",
             "Mode 1: Dua Warna Sekaligus (AND / OR)",
@@ -157,30 +202,44 @@ class PluginConfigActivity : AppCompatActivity() {
         }
 
         val pickBtn1 = Button(this).apply {
-            text = "🎯 Ambil Bidik Warna 1: ($lastX1, $lastY1) $lastHex1"
+            text = "🎯 Ambil Bidik Warna 1: ($pickedX1, $pickedY1) $pickedHex1"
+            isAllCaps = false
             setBackgroundColor(Color.parseColor("#1E88E5"))
             setTextColor(Color.WHITE)
             layoutParams = buttonParams(topMarginDp = 8)
         }
+        val refInfo1 = TextView(this).apply {
+            text = "Referensi Layar Area 1: ${activeRef1.formatTag()}"
+            textSize = 11.5f
+            setTextColor(Color.parseColor("#90CAF9"))
+            setPadding(0, dp(2), 0, dp(2))
+        }
         color1Container.addView(pickBtn1)
+        color1Container.addView(refInfo1)
 
-        val initX1 = oldBundle?.getInt("x", lastX1)?.takeIf { it >= 0 } ?: lastX1
-        val initY1 = oldBundle?.getInt("y", lastY1)?.takeIf { it >= 0 } ?: lastY1
-        val initHex1 = normalizeHexOrDefault(oldBundle?.getString("hex"), lastHex1)
+        val initX1 = oldBundle?.getInt("x", pickedX1)?.takeIf { it >= 0 } ?: pickedX1
+        val initY1 = oldBundle?.getInt("y", pickedY1)?.takeIf { it >= 0 } ?: pickedY1
+        val initHex1 = ColorEngineMath.normalizeHexOrDefault(oldBundle?.getString("hex"), pickedHex1)
 
         val x1Input = createInput("X1", InputType.TYPE_CLASS_NUMBER, initX1.toString())
         val y1Input = createInput("Y1", InputType.TYPE_CLASS_NUMBER, initY1.toString())
-        val hex1Input = createInput("#RRGGBB", InputType.TYPE_CLASS_TEXT, initHex1)
+        val (hex1Row, hex1Input) = createHexInputRow("#RRGGBB", initHex1)
 
         pickBtn1.setOnClickListener {
-            val p = getSharedPreferences("fast_auto_prefs", Context.MODE_PRIVATE)
-            val px = p.getInt("picked_x", 540).coerceAtLeast(0)
-            val py = p.getInt("picked_y", 1200).coerceAtLeast(0)
-            val ph = normalizeHexOrDefault(p.getString("picked_hex", "#FF0000"), "#FF0000")
+            val p = getSharedPreferences(FloatingPickerController.PREFS_NAME, Context.MODE_PRIVATE)
+            val px = p.getInt(FloatingPickerController.KEY_X1, 540).coerceAtLeast(0)
+            val py = p.getInt(FloatingPickerController.KEY_Y1, 1200).coerceAtLeast(0)
+            val ph = ColorEngineMath.normalizeHexOrDefault(
+                p.getString(FloatingPickerController.KEY_HEX1, "#FF0000"),
+                "#FF0000"
+            )
+            activeRef1 = readSlotRefFromPrefs(p, slot = 1, fallback = currentScreenReference())
             x1Input.setText(px.toString())
             y1Input.setText(py.toString())
             hex1Input.setText(ph)
             hex1Input.error = null
+            pickBtn1.text = "🎯 Ambil Bidik Warna 1: ($px, $py) $ph"
+            refInfo1.text = "Referensi Layar Area 1: ${activeRef1.formatTag()}"
         }
 
         color1Container.addView(createLabel("Koordinat Pusat X1:"))
@@ -188,7 +247,7 @@ class PluginConfigActivity : AppCompatActivity() {
         color1Container.addView(createLabel("Koordinat Pusat Y1:"))
         color1Container.addView(y1Input)
         color1Container.addView(createLabel("Target Warna 1 Hex (#RRGGBB):"))
-        color1Container.addView(hex1Input)
+        color1Container.addView(hex1Row)
         layout.addView(color1Container)
 
         // ================= BLOK WARNA 2 =================
@@ -205,16 +264,24 @@ class PluginConfigActivity : AppCompatActivity() {
         color2Container.addView(logicContainer)
 
         val pickBtn2 = Button(this).apply {
-            text = "🎯 Ambil Bidik Warna 2: ($lastX2, $lastY2) $lastHex2"
+            text = "🎯 Ambil Bidik Warna 2: ($pickedX2, $pickedY2) $pickedHex2"
+            isAllCaps = false
             setBackgroundColor(Color.parseColor("#8E24AA"))
             setTextColor(Color.WHITE)
             layoutParams = buttonParams(topMarginDp = 8)
         }
+        val refInfo2 = TextView(this).apply {
+            text = "Referensi Layar Area 2: ${activeRef2.formatTag()}"
+            textSize = 11.5f
+            setTextColor(Color.parseColor("#CE93D8"))
+            setPadding(0, dp(2), 0, dp(2))
+        }
         color2Container.addView(pickBtn2)
+        color2Container.addView(refInfo2)
 
-        val initX2 = oldBundle?.getInt("x2", lastX2)?.takeIf { it >= 0 } ?: lastX2
-        val initY2 = oldBundle?.getInt("y2", lastY2)?.takeIf { it >= 0 } ?: lastY2
-        val initHex2 = normalizeHexOrDefault(oldBundle?.getString("hex2"), lastHex2)
+        val initX2 = oldBundle?.getInt("x2", pickedX2)?.takeIf { it >= 0 } ?: pickedX2
+        val initY2 = oldBundle?.getInt("y2", pickedY2)?.takeIf { it >= 0 } ?: pickedY2
+        val initHex2 = ColorEngineMath.normalizeHexOrDefault(oldBundle?.getString("hex2"), pickedHex2)
 
         val coord2FieldsContainer = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
@@ -227,19 +294,25 @@ class PluginConfigActivity : AppCompatActivity() {
         coord2FieldsContainer.addView(y2Input)
         color2Container.addView(coord2FieldsContainer)
 
-        val hex2Input = createInput("#RRGGBB", InputType.TYPE_CLASS_TEXT, initHex2)
+        val (hex2Row, hex2Input) = createHexInputRow("#RRGGBB", initHex2)
         color2Container.addView(createLabel("Target Warna 2 Hex (#RRGGBB):"))
-        color2Container.addView(hex2Input)
+        color2Container.addView(hex2Row)
 
         pickBtn2.setOnClickListener {
-            val p = getSharedPreferences("fast_auto_prefs", Context.MODE_PRIVATE)
-            val px2 = p.getInt("picked_x2", lastX2).coerceAtLeast(0)
-            val py2 = p.getInt("picked_y2", lastY2).coerceAtLeast(0)
-            val ph2 = normalizeHexOrDefault(p.getString("picked_hex2", "#00FF00"), "#00FF00")
+            val p = getSharedPreferences(FloatingPickerController.PREFS_NAME, Context.MODE_PRIVATE)
+            val px2 = p.getInt(FloatingPickerController.KEY_X2, pickedX2).coerceAtLeast(0)
+            val py2 = p.getInt(FloatingPickerController.KEY_Y2, pickedY2).coerceAtLeast(0)
+            val ph2 = ColorEngineMath.normalizeHexOrDefault(
+                p.getString(FloatingPickerController.KEY_HEX2, "#00FF00"),
+                "#00FF00"
+            )
+            activeRef2 = readSlotRefFromPrefs(p, slot = 2, fallback = currentScreenReference())
             x2Input.setText(px2.toString())
             y2Input.setText(py2.toString())
             hex2Input.setText(ph2)
             hex2Input.error = null
+            pickBtn2.text = "🎯 Ambil Bidik Warna 2: ($px2, $py2) $ph2"
+            refInfo2.text = "Referensi Layar Area 2: ${activeRef2.formatTag()}"
         }
 
         layout.addView(color2Container)
@@ -248,22 +321,30 @@ class PluginConfigActivity : AppCompatActivity() {
         val radiusInput = createInput(
             "Radius Area (± px, disarankan 10 - 120)",
             InputType.TYPE_CLASS_NUMBER,
-            (oldBundle?.getInt("radius", 40) ?: 40).coerceIn(1, 600).toString()
+            (oldBundle?.getInt("radius", 40) ?: 40)
+                .coerceIn(ColorEngineMath.MIN_RADIUS, ColorEngineMath.MAX_RADIUS)
+                .toString()
         )
         val stepInput = createInput(
             "Langkah Piksel (1 = Sangat Akurat, 2 = Seimbang)",
             InputType.TYPE_CLASS_NUMBER,
-            (oldBundle?.getInt("step", 2) ?: 2).coerceIn(1, 24).toString()
+            (oldBundle?.getInt("step", 2) ?: 2)
+                .coerceIn(ColorEngineMath.MIN_STEP, ColorEngineMath.MAX_STEP)
+                .toString()
         )
         val tolInput = createInput(
             "Toleransi Warna (0 - 255, disarankan 15 - 30)",
             InputType.TYPE_CLASS_NUMBER,
-            (oldBundle?.getInt("tolerance", 20) ?: 20).coerceIn(0, 255).toString()
+            (oldBundle?.getInt("tolerance", 20) ?: 20)
+                .coerceIn(ColorEngineMath.MIN_TOLERANCE, ColorEngineMath.MAX_TOLERANCE)
+                .toString()
         )
         val minMatchesInput = createInput(
             "Jumlah Piksel Cocok Minimum (1 = 1 Piksel, >=3 = Anti-Noise)",
             InputType.TYPE_CLASS_NUMBER,
-            (oldBundle?.getInt("minMatches", 1) ?: 1).coerceIn(1, 500).toString()
+            (oldBundle?.getInt("minMatches", 1) ?: 1)
+                .coerceIn(ColorEngineMath.MIN_MATCHES, ColorEngineMath.MAX_MATCHES)
+                .toString()
         )
 
         layout.addView(createLabel("Radius Area ROI (± piksel):"))
@@ -287,7 +368,8 @@ class PluginConfigActivity : AppCompatActivity() {
                 ScreenCaptureService.PICK_ONE_COLOR_1
             }
 
-            pickOneContainer.visibility = if (mode == ScreenCaptureService.COLOR_MODE_PICK_ONE) View.VISIBLE else View.GONE
+            pickOneContainer.visibility =
+                if (mode == ScreenCaptureService.COLOR_MODE_PICK_ONE) View.VISIBLE else View.GONE
 
             val show1 = when (mode) {
                 ScreenCaptureService.COLOR_MODE_SINGLE,
@@ -303,19 +385,19 @@ class PluginConfigActivity : AppCompatActivity() {
 
             color1Container.visibility = if (show1) View.VISIBLE else View.GONE
             color2Container.visibility = if (show2) View.VISIBLE else View.GONE
-            logicContainer.visibility = if (mode == ScreenCaptureService.COLOR_MODE_DUAL_SIMULTANEOUS) View.VISIBLE else View.GONE
-            coord2FieldsContainer.visibility = if (show2 && !(mode == ScreenCaptureService.COLOR_MODE_DUAL_SIMULTANEOUS && sameCoordCheck.isChecked)) {
-                View.VISIBLE
-            } else {
-                View.GONE
-            }
+            logicContainer.visibility =
+                if (mode == ScreenCaptureService.COLOR_MODE_DUAL_SIMULTANEOUS) View.VISIBLE else View.GONE
+
+            val hideCoord2 = (mode == ScreenCaptureService.COLOR_MODE_DUAL_SIMULTANEOUS && sameCoordCheck.isChecked)
+            coord2FieldsContainer.visibility = if (show2 && !hideCoord2) View.VISIBLE else View.GONE
+            refInfo2.visibility = if (show2 && !hideCoord2) View.VISIBLE else View.GONE
         }
 
-        val visibilityListener = object : android.widget.AdapterView.OnItemSelectedListener {
-            override fun onItemSelected(parent: android.widget.AdapterView<*>?, view: View?, position: Int, id: Long) {
+        val visibilityListener = object : AdapterView.OnItemSelectedListener {
+            override fun onItemSelected(parent: AdapterView<*>?, view: View?, position: Int, id: Long) {
                 refreshVisibility()
             }
-            override fun onNothingSelected(parent: android.widget.AdapterView<*>?) {}
+            override fun onNothingSelected(parent: AdapterView<*>?) {}
         }
         modeSpinner.onItemSelectedListener = visibilityListener
         pickOneSpinner.onItemSelectedListener = visibilityListener
@@ -324,6 +406,7 @@ class PluginConfigActivity : AppCompatActivity() {
 
         val saveBtn = Button(this).apply {
             text = "✅ SIMPAN KE BLOK AUTOMATE"
+            isAllCaps = false
             setBackgroundColor(Color.parseColor("#43A047"))
             setTextColor(Color.WHITE)
             layoutParams = buttonParams(topMarginDp = 18)
@@ -352,50 +435,52 @@ class PluginConfigActivity : AppCompatActivity() {
                 val use2 = (mode == ScreenCaptureService.COLOR_MODE_DUAL_SIMULTANEOUS) ||
                     (mode == ScreenCaptureService.COLOR_MODE_PICK_ONE && pickOne == ScreenCaptureService.PICK_ONE_COLOR_2)
 
-                val x1 = (x1Input.text.toString().toIntOrNull() ?: lastX1).coerceAtLeast(0)
-                val y1 = (y1Input.text.toString().toIntOrNull() ?: lastY1).coerceAtLeast(0)
-                var rgb1 = ScreenCaptureService.parseHexToIntOrNull(hex1Input.text.toString().trim()) ?: 0
-                var hex1 = if (rgb1 != 0) String.format("#%06X", rgb1) else normalizeHexOrDefault(hex1Input.text.toString().trim(), lastHex1)
+                val x1 = (x1Input.text.toString().toIntOrNull() ?: pickedX1).coerceAtLeast(0)
+                val y1 = (y1Input.text.toString().toIntOrNull() ?: pickedY1).coerceAtLeast(0)
+                val rawHex1 = hex1Input.text.toString().trim()
+                val parsed1 = ColorEngineMath.parseHexToIntOrNull(rawHex1)
 
-                if (use1) {
-                    val parsed1 = ScreenCaptureService.parseHexToIntOrNull(hex1Input.text.toString().trim())
-                    if (parsed1 == null) {
-                        hex1Input.error = "Format Hex harus #RRGGBB (contoh: #FF0000)"
-                        hex1Input.requestFocus()
-                        return@setOnClickListener
-                    }
-                    hex1Input.error = null
-                    rgb1 = parsed1
-                    hex1 = String.format("#%06X", rgb1)
+                if (use1 && parsed1 == null) {
+                    hex1Input.error = "Format Hex harus #RRGGBB (contoh: #FF0000)"
+                    hex1Input.requestFocus()
+                    return@setOnClickListener
+                }
+                hex1Input.error = null
+                val rgb1 = parsed1 ?: (ColorEngineMath.parseHexToIntOrNull(pickedHex1) ?: 0)
+                val hex1 = if (parsed1 != null) ColorEngineMath.formatRgbHex(parsed1) else pickedHex1
+
+                var x2 = (x2Input.text.toString().toIntOrNull() ?: pickedX2).coerceAtLeast(0)
+                var y2 = (y2Input.text.toString().toIntOrNull() ?: pickedY2).coerceAtLeast(0)
+                val rawHex2 = hex2Input.text.toString().trim()
+                val parsed2 = ColorEngineMath.parseHexToIntOrNull(rawHex2)
+
+                if (use2 && parsed2 == null) {
+                    hex2Input.error = "Format Hex harus #RRGGBB (contoh: #00FF00)"
+                    hex2Input.requestFocus()
+                    return@setOnClickListener
+                }
+                hex2Input.error = null
+                val rgb2 = parsed2 ?: (ColorEngineMath.parseHexToIntOrNull(pickedHex2) ?: 0)
+                val hex2 = if (parsed2 != null) ColorEngineMath.formatRgbHex(parsed2) else pickedHex2
+
+                var finalRef2 = activeRef2
+                if (use2 && mode == ScreenCaptureService.COLOR_MODE_DUAL_SIMULTANEOUS && sameCoord2 && use1) {
+                    x2 = x1
+                    y2 = y1
+                    finalRef2 = activeRef1
                 }
 
-                var x2 = (x2Input.text.toString().toIntOrNull() ?: lastX2).coerceAtLeast(0)
-                var y2 = (y2Input.text.toString().toIntOrNull() ?: lastY2).coerceAtLeast(0)
-                var rgb2 = ScreenCaptureService.parseHexToIntOrNull(hex2Input.text.toString().trim()) ?: 0
-                var hex2 = if (rgb2 != 0) String.format("#%06X", rgb2) else normalizeHexOrDefault(hex2Input.text.toString().trim(), lastHex2)
+                // Kunci referensi utama kompatibel mundur: Mode 3 W2 pakai ref2, lainnya pakai ref1
+                val primaryRef = if (!use1 && use2) finalRef2 else activeRef1
 
-                if (use2) {
-                    if (mode == ScreenCaptureService.COLOR_MODE_DUAL_SIMULTANEOUS && sameCoord2 && use1) {
-                        x2 = x1
-                        y2 = y1
-                    }
-                    val parsed2 = ScreenCaptureService.parseHexToIntOrNull(hex2Input.text.toString().trim())
-                    if (parsed2 == null) {
-                        hex2Input.error = "Format Hex harus #RRGGBB (contoh: #00FF00)"
-                        hex2Input.requestFocus()
-                        return@setOnClickListener
-                    }
-                    hex2Input.error = null
-                    rgb2 = parsed2
-                    hex2 = String.format("#%06X", rgb2)
-                }
-
-                val radius = (radiusInput.text.toString().toIntOrNull() ?: 40).coerceIn(1, 600)
-                val step = (stepInput.text.toString().toIntOrNull() ?: 2).coerceIn(1, 24)
-                val tol = (tolInput.text.toString().toIntOrNull() ?: 20).coerceIn(0, 255)
-                val minMatches = (minMatchesInput.text.toString().toIntOrNull() ?: 1).coerceIn(1, 500)
-
-                val (refW, refH, refRot) = currentScreenReference()
+                val radius = (radiusInput.text.toString().toIntOrNull() ?: 40)
+                    .coerceIn(ColorEngineMath.MIN_RADIUS, ColorEngineMath.MAX_RADIUS)
+                val step = (stepInput.text.toString().toIntOrNull() ?: 2)
+                    .coerceIn(ColorEngineMath.MIN_STEP, ColorEngineMath.MAX_STEP)
+                val tol = (tolInput.text.toString().toIntOrNull() ?: 20)
+                    .coerceIn(ColorEngineMath.MIN_TOLERANCE, ColorEngineMath.MAX_TOLERANCE)
+                val minMatches = (minMatchesInput.text.toString().toIntOrNull() ?: 1)
+                    .coerceIn(ColorEngineMath.MIN_MATCHES, ColorEngineMath.MAX_MATCHES)
 
                 val resultBundle = Bundle().apply {
                     putInt("colorMode", mode)
@@ -410,9 +495,17 @@ class PluginConfigActivity : AppCompatActivity() {
                     putInt("y2", y2)
                     putString("hex2", hex2)
                     putInt("rgb2", rgb2)
-                    putInt("refWidth", refW)
-                    putInt("refHeight", refH)
-                    putInt("refRotation", refRot)
+                    // Referensi utama (kompatibel 100% dengan flow lama)
+                    putInt("refWidth", primaryRef.width)
+                    putInt("refHeight", primaryRef.height)
+                    putInt("refRotation", primaryRef.rotation)
+                    // Referensi snapshot independen per slot Area 1 & Area 2 (V3.0)
+                    putInt("refWidth1", activeRef1.width)
+                    putInt("refHeight1", activeRef1.height)
+                    putInt("refRotation1", activeRef1.rotation)
+                    putInt("refWidth2", finalRef2.width)
+                    putInt("refHeight2", finalRef2.height)
+                    putInt("refRotation2", finalRef2.rotation)
                     putInt("radius", radius)
                     putInt("step", step)
                     putInt("tolerance", tol)
@@ -435,14 +528,17 @@ class PluginConfigActivity : AppCompatActivity() {
                 }
 
                 val resultIntent = Intent().apply {
-                    putExtra("com.twofortyfouram.locale.intent.extra.BUNDLE", resultBundle)
+                    putExtra(PluginFireReceiver.EXTRA_BUNDLE, resultBundle)
                     putExtra("com.twofortyfouram.locale.intent.extra.BLURB", blurb)
                     putExtra(
                         PluginFireReceiver.EXTRA_RELEVANT_VARIABLES,
                         arrayOf(
                             "%fastauto_status\nStatus Hasil\nSATISFIED, UNSATISFIED, atau UNKNOWN",
                             "%fastauto_detail\nDetail Kode\nKode hasil atau alasan error",
-                            "%fastauto_match_count\nJumlah Piksel Cocok\nJumlah piksel yang memenuhi toleransi"
+                            "%fastauto_match_count\nJumlah Piksel Cocok\nJumlah piksel yang memenuhi toleransi",
+                            "%fastauto_actual_hex1\nWarna Aktual Pusat 1\nKode Hex (#RRGGBB) piksel pusat Area 1 yang terbaca",
+                            "%fastauto_actual_hex2\nWarna Aktual Pusat 2\nKode Hex (#RRGGBB) piksel pusat Area 2 yang terbaca",
+                            "%fastauto_latency_ms\nLatensi Evaluasi (ms)\nWaktu eksekusi one-shot dalam milidetik"
                         )
                     )
                 }
@@ -455,9 +551,38 @@ class PluginConfigActivity : AppCompatActivity() {
         setContentView(scroll)
     }
 
-    private fun currentScreenReference(): Triple<Int, Int, Int> {
+    private fun readSlotRefFromPrefs(
+        prefs: android.content.SharedPreferences,
+        slot: Int,
+        fallback: ScreenRef
+    ): ScreenRef {
+        val wKey = if (slot == 1) FloatingPickerController.KEY_REF_W1 else FloatingPickerController.KEY_REF_W2
+        val hKey = if (slot == 1) FloatingPickerController.KEY_REF_H1 else FloatingPickerController.KEY_REF_H2
+        val rotKey = if (slot == 1) FloatingPickerController.KEY_REF_ROT1 else FloatingPickerController.KEY_REF_ROT2
+        val w = prefs.getInt(wKey, 0)
+        val h = prefs.getInt(hKey, 0)
+        val rot = prefs.getInt(rotKey, fallback.rotation)
+        return if (w > 0 && h > 0) ScreenRef(w, h, rot) else fallback
+    }
+
+    private fun readRefFromBundle(
+        bundle: Bundle?,
+        wKey: String,
+        hKey: String,
+        rotKey: String,
+        fallback: ScreenRef?
+    ): ScreenRef? {
+        if (bundle == null) return fallback
+        val w = bundle.getInt(wKey, 0)
+        val h = bundle.getInt(hKey, 0)
+        if (w <= 0 || h <= 0) return fallback
+        val rot = bundle.getInt(rotKey, fallback?.rotation ?: Surface.ROTATION_0)
+        return ScreenRef(w, h, rot)
+    }
+
+    private fun currentScreenReference(): ScreenRef {
         if (ScreenCaptureService.screenWidth > 0 && ScreenCaptureService.screenHeight > 0) {
-            return Triple(
+            return ScreenRef(
                 ScreenCaptureService.screenWidth,
                 ScreenCaptureService.screenHeight,
                 ScreenCaptureService.screenRotation
@@ -477,13 +602,52 @@ class PluginConfigActivity : AppCompatActivity() {
         }
         return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
             val b = wm.maximumWindowMetrics.bounds
-            Triple(b.width().coerceAtLeast(1), b.height().coerceAtLeast(1), rot)
+            ScreenRef(b.width().coerceAtLeast(1), b.height().coerceAtLeast(1), rot)
         } else {
             val metrics = DisplayMetrics()
             @Suppress("DEPRECATION")
             wm.defaultDisplay.getRealMetrics(metrics)
-            Triple(metrics.widthPixels.coerceAtLeast(1), metrics.heightPixels.coerceAtLeast(1), rot)
+            ScreenRef(metrics.widthPixels.coerceAtLeast(1), metrics.heightPixels.coerceAtLeast(1), rot)
         }
+    }
+
+    private fun createHexInputRow(hintStr: String, initialHex: String): Pair<LinearLayout, EditText> {
+        val row = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+
+        val swatchDrawable = GradientDrawable().apply {
+            cornerRadius = dp(6).toFloat()
+            setStroke(dp(1).coerceAtLeast(2), Color.WHITE)
+            val parsed = ColorEngineMath.parseHexToIntOrNull(initialHex)
+            setColor(if (parsed != null) (0xFF000000.toInt() or parsed) else Color.parseColor("#333333"))
+        }
+
+        val swatchView = View(this).apply {
+            background = swatchDrawable
+            layoutParams = LinearLayout.LayoutParams(dp(36), dp(36)).apply {
+                setMargins(0, 0, dp(8), 0)
+            }
+        }
+
+        val input = createInput(hintStr, InputType.TYPE_CLASS_TEXT, initialHex).apply {
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+            addTextChangedListener(object : TextWatcher {
+                override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
+                override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {}
+                override fun afterTextChanged(s: Editable?) {
+                    val parsed = ColorEngineMath.parseHexToIntOrNull(s?.toString())
+                    swatchDrawable.setColor(
+                        if (parsed != null) (0xFF000000.toInt() or parsed) else Color.parseColor("#333333")
+                    )
+                }
+            })
+        }
+
+        row.addView(swatchView)
+        row.addView(input)
+        return Pair(row, input)
     }
 
     private fun createDarkSpinnerAdapter(items: Array<String>): ArrayAdapter<String> {
@@ -522,11 +686,6 @@ class PluginConfigActivity : AppCompatActivity() {
         LinearLayout.LayoutParams.WRAP_CONTENT
     ).apply {
         setMargins(0, dp(topMarginDp), 0, dp(4))
-    }
-
-    private fun normalizeHexOrDefault(raw: String?, fallback: String): String {
-        val parsed = ScreenCaptureService.parseHexToIntOrNull(raw)
-        return if (parsed != null) String.format("#%06X", parsed) else fallback
     }
 
     private fun createLabel(txt: String) = TextView(this).apply {
