@@ -4,7 +4,7 @@ on:
   push:
     branches: [ "main", "master" ]
     paths:
-      - 'revisi_masuk/*.zip'
+      - 'revisi_*.zip'
   workflow_dispatch:
 
 permissions:
@@ -21,7 +21,7 @@ jobs:
       - name: Checkout Repositori
         uses: actions/checkout@v4
 
-      - name: Ekstrak ZIP Revisi & Hapus Arsip
+      - name: Ekstrak ZIP Revisi di Root & Hapus Arsip
         run: |
           python3 - <<'PY'
           import glob
@@ -30,9 +30,9 @@ jobs:
           import sys
           import zipfile
 
-          zips = sorted(glob.glob("revisi_masuk/*.zip"))
+          zips = sorted(glob.glob("revisi_*.zip"))
           if not zips:
-              print("Tidak ada file ZIP di revisi_masuk/.")
+              print("Tidak ada file revisi_*.zip di root repositori.")
               sys.exit(0)
 
           repo_root = os.path.realpath(".")
@@ -64,8 +64,8 @@ jobs:
                       if norm == ".github/workflows" or norm.startswith(".github/workflows/"):
                           raise RuntimeError(f"Dilarang mengubah workflow lewat ZIP: {raw_name}")
 
-                      if norm == "revisi_masuk" or norm.startswith("revisi_masuk/"):
-                          raise RuntimeError(f"Dilarang mengekstrak ke folder revisi_masuk: {raw_name}")
+                      if "/" not in norm and norm.startswith("revisi_") and norm.endswith(".zip"):
+                          raise RuntimeError(f"Dilarang mengekstrak arsip revisi ke root: {raw_name}")
 
                       target = os.path.realpath(os.path.join(repo_root, norm))
                       if not target.startswith(repo_root + os.sep):
@@ -78,13 +78,6 @@ jobs:
 
               os.remove(zpath)
               processed.append(os.path.basename(zpath))
-
-          # Pertahankan folder revisi_masuk agar selalu muncul di GitHub Web
-          os.makedirs("revisi_masuk", exist_ok=True)
-          gitkeep = os.path.join("revisi_masuk", ".gitkeep")
-          if not os.path.exists(gitkeep):
-              with open(gitkeep, "w", encoding="utf-8") as f:
-                  f.write("")
 
           with open(os.environ["GITHUB_ENV"], "a", encoding="utf-8") as envf:
               envf.write(f"PROCESSED_ZIPS={', '.join(processed)}\n")
