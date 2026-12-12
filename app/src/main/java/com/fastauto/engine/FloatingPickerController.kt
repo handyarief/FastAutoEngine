@@ -62,6 +62,7 @@ class FloatingPickerController(context: Context) : ScreenCaptureService.PickerOv
 
         private const val SAMPLE_THROTTLE_MS = 40L
         private const val DELAYED_FRESH_SAMPLE_MS = 45L
+        private const val MAX_FORCE_SAMPLE_RETRIES = 8
     }
 
     private val appContext: Context = context.applicationContext
@@ -228,6 +229,7 @@ class FloatingPickerController(context: Context) : ScreenCaptureService.PickerOv
         stopRepeatMove()
         delayedSampleRunnable?.let { uiHandler.removeCallbacks(it) }
         delayedSampleRunnable = null
+        uiHandler.removeCallbacksAndMessages(null)
         sampleSeq.incrementAndGet()
         isSamplingInFlight.set(false)
 
@@ -820,7 +822,8 @@ class FloatingPickerController(context: Context) : ScreenCaptureService.PickerOv
         rawY: Int,
         forceSample: Boolean,
         forceFreshFrame: Boolean,
-        onDone: ((Boolean) -> Unit)? = null
+        onDone: ((Boolean) -> Unit)? = null,
+        retryCount: Int = 0
     ) {
         val (physW, physH) = getExactScreenSize()
         val bufW = if (ScreenCaptureService.screenWidth > 0) ScreenCaptureService.screenWidth else physW
@@ -852,19 +855,33 @@ class FloatingPickerController(context: Context) : ScreenCaptureService.PickerOv
 
         if (!isSamplingInFlight.compareAndSet(false, true)) {
             if (forceSample) {
-                uiHandler.postDelayed({
-                    if (isShowing()) {
-                        updateCoordinatesAndSample(
-                            rawX = rawX,
-                            rawY = rawY,
-                            forceSample = true,
-                            forceFreshFrame = forceFreshFrame,
-                            onDone = onDone
-                        )
-                    } else {
-                        onDone?.invoke(false)
-                    }
-                }, 25L)
+                if (retryCount < MAX_FORCE_SAMPLE_RETRIES) {
+                    uiHandler.postDelayed({
+                        if (isShowing()) {
+                            val liveTarget = crosshairView
+                            var nextRawX = rawX
+                            var nextRawY = rawY
+                            if (liveTarget != null) {
+                                val loc = IntArray(2)
+                                liveTarget.getLocationOnScreen(loc)
+                                nextRawX = loc[0] + (liveTarget.width / 2)
+                                nextRawY = loc[1] + (liveTarget.height / 2)
+                            }
+                            updateCoordinatesAndSample(
+                                rawX = nextRawX,
+                                rawY = nextRawY,
+                                forceSample = true,
+                                forceFreshFrame = forceFreshFrame,
+                                onDone = onDone,
+                                retryCount = retryCount + 1
+                            )
+                        } else {
+                            onDone?.invoke(false)
+                        }
+                    }, 25L)
+                } else {
+                    onDone?.invoke(false)
+                }
             } else {
                 onDone?.invoke(hasValidHexSample)
             }

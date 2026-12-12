@@ -800,7 +800,11 @@ class ScreenCaptureService : Service() {
     }
 
     private var displayManager: DisplayManager? = null
+    private val pickerHostLock = Object()
     private var pickerHost: PickerOverlayHost? = null
+    private var lastOverlayW: Int = 0
+    private var lastOverlayH: Int = 0
+    private var lastOverlayRot: Int = Surface.ROTATION_0
     private val userInitiatedStop = AtomicBoolean(false)
 
     private val displayListener = object : DisplayManager.DisplayListener {
@@ -825,7 +829,7 @@ class ScreenCaptureService : Service() {
         when (intent?.action) {
             ACTION_STOP_SERVICE -> {
                 userInitiatedStop.set(true)
-                hidePickerOverlayInternal()
+                hidePickerOverlayInternal(releaseHost = true)
                 shutdownServiceCompletely()
                 return START_NOT_STICKY
             }
@@ -878,25 +882,66 @@ class ScreenCaptureService : Service() {
     }
 
     private fun isOverlayShowingInternal(): Boolean {
-        return pickerHost?.isShowing() == true
+        val host = synchronized(pickerHostLock) { pickerHost }
+        return host?.isShowing() == true
     }
 
     private fun showPickerOverlayInternal() {
-        mainHandler.post {
-            val host = pickerHost ?: pickerHostFactory?.invoke(this)?.also { pickerHost = it }
-            if (host != null) {
+        val showAction = Runnable {
+            val host = synchronized(pickerHostLock) {
+                pickerHost ?: (pickerHostFactory?.invoke(this) ?: FloatingPickerController(this)).also {
+                    pickerHost = it
+                }
+            }
+            val (size, meta) = readDisplayMetrics()
+            lastOverlayW = size.first
+            lastOverlayH = size.second
+            lastOverlayRot = meta.second
+            try {
+                host.show(this)
+            } catch (_: Throwable) {}
+        }
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            showAction.run()
+        } else {
+            mainHandler.post(showAction)
+        }
+    }
+
+    private fun hidePickerOverlayInternal(releaseHost: Boolean = false) {
+        val host = synchronized(pickerHostLock) {
+            val current = pickerHost
+            if (releaseHost) {
+                pickerHost = null
+            }
+            current
+        } ?: return
+
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            try {
+                host.hide()
+            } catch (_: Throwable) {}
+        } else {
+            mainHandler.post {
                 try {
-                    host.show(this)
+                    host.hide()
                 } catch (_: Throwable) {}
             }
         }
     }
 
-    private fun hidePickerOverlayInternal() {
-        mainHandler.post {
+    private fun notifyOverlayDisplayChanged() {
+        val host = synchronized(pickerHostLock) { pickerHost } ?: return
+        if (Looper.myLooper() == Looper.getMainLooper()) {
             try {
-                pickerHost?.hide()
+                if (host.isShowing()) host.onDisplayChanged()
             } catch (_: Throwable) {}
+        } else {
+            mainHandler.post {
+                try {
+                    if (host.isShowing()) host.onDisplayChanged()
+                } catch (_: Throwable) {}
+            }
         }
     }
 
@@ -932,16 +977,24 @@ class ScreenCaptureService : Service() {
         val (size, meta) = readDisplayMetrics()
         val (w, h) = size
         val (dpi, rot) = meta
-        applyResize(w, h, dpi, rot)
+        val notifiedByProjection = applyResize(w, h, dpi, rot)
+        if (!notifiedByProjection && isOverlayShowingInternal()) {
+            if (w != lastOverlayW || h != lastOverlayH || rot != lastOverlayRot) {
+                lastOverlayW = w
+                lastOverlayH = h
+                lastOverlayRot = rot
+                notifyOverlayDisplayChanged()
+            }
+        }
     }
 
-    private fun applyResize(newW: Int, newH: Int, newDpi: Int, newRot: Int) {
-        if (newW <= 0 || newH <= 0) return
+    private fun applyResize(newW: Int, newH: Int, newDpi: Int, newRot: Int): Boolean {
+        if (newW <= 0 || newH <= 0) return false
         var changed = false
         synchronized(stateLock) {
-            val vd = virtualDisplay ?: return
+            val vd = virtualDisplay ?: return false
             if (newW == screenWidth && newH == screenHeight && newDpi == screenDensity && newRot == screenRotation) {
-                return
+                return false
             }
             changed = true
             screenWidth = newW
@@ -965,13 +1018,15 @@ class ScreenCaptureService : Service() {
         }
 
         if (changed) {
+            lastOverlayW = newW
+            lastOverlayH = newH
+            lastOverlayRot = newRot
             synchronized(frameLock) {
                 frameLock.notifyAll()
             }
-            mainHandler.post {
-                try { pickerHost?.onDisplayChanged() } catch (_: Throwable) {}
-            }
+            notifyOverlayDisplayChanged()
         }
+        return changed
     }
 
     private fun startProjection(resultCode: Int, data: Intent): Boolean {
@@ -997,7 +1052,7 @@ class ScreenCaptureService : Service() {
                 if (revokedBySystem) {
                     showRevokedAlertNotification()
                 }
-                hidePickerOverlayInternal()
+                hidePickerOverlayInternal(releaseHost = true)
                 shutdownServiceCompletely()
             }
 
@@ -1172,8 +1227,7 @@ class ScreenCaptureService : Service() {
     override fun onDestroy() {
         userInitiatedStop.set(true)
         try { displayManager?.unregisterDisplayListener(displayListener) } catch (_: Throwable) {}
-        hidePickerOverlayInternal()
-        pickerHost = null
+        hidePickerOverlayInternal(releaseHost = true)
         stopProjection()
         if (serviceInstance === this) {
             serviceInstance = null
